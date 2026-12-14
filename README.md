@@ -142,15 +142,17 @@ Real-time **120 Hz** screen-projected 3D curve grooming (`StrandSculptEngine.ts`
 
 ---
 
-## 📦 Production Export Formats
+## 📦 Production Export Formats & Independent Group Filter
+
+All export formats share an **Independent Export Group Filter** (`All Hair`, `Scalp Only`, `Facial Only`, or `Custom` per-zone toggles for `0: head_hair`, `1: mustache`, `2: beard`, `3: stubble`, `4: eyebrows`, plus optional `Mannequin (.GLB)`). Changing export groups **never** re-runs segmentation or strand tracing, preserving the exact sculpted groom silhouette while letting you export e.g. **`Scalp Only`** (`groom_group_id = 0` only — excluding mustache, beard, stubble, eyebrows, and any mannequin mesh).
 
 | Format | Target Pipeline & Specification |
 | :--- | :--- |
-| **Alembic Groom (`.abc`)** | **Zero-dependency native binary Ogawa v1 writer** (`alembicExporter.ts`). Serializes `AbcGeom::ICurves` conforming to **Unreal Engine 5 Groom Import Spec v1.5** with per-curve `groom_group_id` (`0..4`), `groom_guide`, `groom_width`, `groom_root_uv`, and `groom_color`. Drag-and-drop directly into **UE 5.1–5.5+**. |
-| **UE5 MetaHuman Bundle (`.py` + `.abc`)** | Generates an Unreal Editor Python automation script configuring `unreal.GroomImportOptions`, binding assets to MetaHuman `Face` / `Body` SkeletalMeshes, and setting up per-group physics & LODs. |
-| **Wavefront Polylines (`.obj`)** | Grouped `v` + `l` curve polylines (`g head_hair`, `g mustache`, `g beard`, `g stubble`, `g eyebrows`) ready for **Blender 4.x** (`Import OBJ` → `Convert to Curves → Hair Curves`), Houdini, Maya, and Cinema 4D. |
-| **Curves JSON v3 (`.json`)** | Full `mesh2hair.curves.v3` document containing 3D control points, root UVs, widths, linear RGB melanin colors, and semantic zone indices. |
-| **3D Mesh (`.glb`)** | Exports polygonal hair geometry (`V-Locks`, `Ribbons`, or `3D Tubes`) paired with the despilled, watertight reconstructed head mannequin for Three.js, Unity, Godot, and mobile engines. |
+| **Alembic Groom (`.abc`)** | **Zero-dependency native binary Ogawa v1 writer** (`alembicExporter.ts`). Serializes `AbcGeom::ICurves` (`/Groom/Guides` + `/Groom/RenderStrands`) conforming to **Unreal Engine 5 Groom Import Spec v1.5** with per-curve `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_root_uv` (`FLOAT2` / 2D `[u, v]`), and per-vertex `groom_width` & `groom_color`. Drag-and-drop directly into **UE 5.1–5.5+**. |
+| **Blender → UE5 MetaHuman Bundle (`.json` + `.py`)** | Exports `mesh2hair.curves.v3` JSON paired with a Blender 3.6 / 4.x+ Python importer (`import_<model>_to_metahuman.py`) that builds native `bpy.data.hair_curves`, writes `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_width` (`FLOAT`), `groom_color` (`FLOAT_COLOR`), and **`groom_root_uv` as 2D `FLOAT2`** on the `CURVE` domain, deselects all scene meshes/mannequins, and exports a curves-only `.abc` for UE5 `GroomBindingAsset`. *(Note: if a `MESH` is active in Blender when running the script, it assigns `curve_data.surface` and `curve_data.surface_uv_map` as metadata references only — it does **not** snap/reproject 3D root positions onto that mesh or recompute `groom_root_uv` / `surface_uv_coordinate`. Use Blender's `Curves → Snap / Attach Hair Curves to Surface` for Blender surface deformation, or UE5 `GroomBindingAsset` for SkeletalMesh binding.)* |
+| **Wavefront Polylines (`.obj`)** | Grouped `v` + `l` curve polylines (`g head_hair`, `g mustache`, `g beard`, `g stubble`, `g eyebrows`) filtered by the active Export Group Filter for **Blender 4.x**, Houdini, Maya, and Cinema 4D. |
+| **Curves JSON v3 (`.json`)** | Filtered `mesh2hair.curves.v3` document containing 3D control points, 2D `groom_root_uv` (`[u, v]`), physical widths, linear RGB melanin colors, and `exportedGroupIds`. |
+| **3D Mesh (`.glb`)** | Exports polygonal hair geometry (`V-Locks`, `Ribbons`, `Strands`, or `3D Tubes`) filtered by selected export groups, optionally paired with the despilled reconstructed head mannequin (`MannequinHead` is always excluded in `Scalp Only` mode). |
 
 ---
 
@@ -187,30 +189,37 @@ npm run build
 You can run the complete 6-stage `mesh-2-hair` conversion and binary `.abc` Alembic export headlessly in TypeScript without mounting the studio UI:
 
 ```ts
+import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   convertMeshToHair,
-  serializeToAlembicOgawa,
-  PRESETS,
+  createGroomExportFilter,
+  createStylizedHairMaterial,
+  serializeStrandCloudToAlembicBytes,
 } from '@vibegameengine/plugin-mesh2hair';
 
 const gltf = await new GLTFLoader().loadAsync('/character_chromakey.glb');
 
-// Run full 6-stage pipeline: Chroma-Key Despill → 5 Zones → Macro-Locks + Facial Hair → TSL Mesh
+// Run full 6-stage pipeline: Chroma-Key Despill -> 5 Zones -> Macro-Locks + Facial Hair -> Geometry
 const result = convertMeshToHair(gltf.scene, {
-  ...PRESETS.natural,
-  strandCount: 16000,
-  chromaSpillSuppression: 0.92, // 92% green chroma-spill removal on hair
-  geometryMode: 'vLocks',
+  segmentation: { chromaSpillSuppression: 0.92 },
+  trace: { strandCount: 16000 },
+  geometry: { geometryType: 'vLocks' },
 });
 
 // Mount reconstructed head & anisotropic WebGPU hair groom into any Three.js scene:
-scene.add(result.mannequinMesh);
-scene.add(result.hairObject);
+const hairMaterial = createStylizedHairMaterial();
+scene.add(new THREE.Mesh(result.mannequinGeometry, new THREE.MeshStandardMaterial()));
+scene.add(new THREE.Mesh(result.hairGeometry, hairMaterial));
 
-// Export binary Ogawa Alembic (.abc) directly for Unreal Engine 5 Groom / MetaHuman:
-const abcBytes: Uint8Array = serializeToAlembicOgawa(result.polylines, {
+// Export binary Ogawa Alembic (.abc) filtered to Scalp Only (excludes mustache, beard & mannequin)
+// without re-running segmentation or altering the traced silhouette:
+const scalpOnly = createGroomExportFilter('scalpOnly');
+const abcBytes: Uint8Array = serializeStrandCloudToAlembicBytes(result.strands, {
+  coordinateSpace: 'ue5MetaHumanCentimeters',
+  volume: result.volume,
   sourceName: 'HeroCharacter',
+  allowedGroups: scalpOnly,
 });
 ```
 

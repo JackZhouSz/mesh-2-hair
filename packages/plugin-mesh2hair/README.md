@@ -8,7 +8,7 @@
   - Chroma-key skin segmentation + 3-stage Linear Green-Spill Unmixing & Geodesic Chromaticity Inpainting.
   - 5-zone MetaHuman anatomical classification (`head_hair`, `mustache`, `beard`, `stubble`, `eyebrows`) with oral-cavity barrier and Dirichlet dermal skin reconstruction.
   - Geodesic Macro-Lock decomposition, FUE acute-angle under-canopy shingling, and biometric facial hair generation.
-  - Binary Ogawa v1 `.abc` Alembic serializer, UE5 MetaHuman Python bundle, Wavefront `.obj` polylines, `mesh2hair.curves.v3.json`, and `.glb` mesh export.
+  - Binary Ogawa v1 `.abc` Alembic serializer, Blender 4.x → UE5 MetaHuman bundle (`bpy.data.hair_curves` with `FLOAT2` `groom_root_uv` and documented metadata-only `surface` / `surface_uv_map` reference), Wavefront `.obj` polylines, `mesh2hair.curves.v3` `.json`, and `.glb` mesh export — all sharing an independent `GroomExportFilter` (`All Hair`, `Scalp Only`, `Facial Only`, `Custom`).
 - **Interactive Viewport Integration (`createMesh2HairStudioPlugin`, `Mesh2HairWorkspace`)**:
   - Mounts onto `@vibegameengine/studio-engine` to provide real-time 50/50 WebGPU split clipping, **Tab Growth Root Point Edit Mode**, **5-Zone Semantic Brush Painting**, **7 Blender-style Hair Curves Sculpt Brushes** (`Comb`, `Cut`, `Delete`, `Smooth`, `Pinch`, `Length`, `Puff`), and 60 Hz **Chaos / Niagara FTL-XPBD Hair Physics** with GPU TSL `textureLoad` guide skinning.
 

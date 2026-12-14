@@ -1,7 +1,11 @@
-import { createCoordinateTransformer } from './serializers';
+import {
+  createCoordinateTransformer,
+  resolveExportAllowedGroupIds,
+} from './serializers';
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
 import type {
   GroomCoordinateSpace,
+  GroomExportFilter,
   SegmentedHairVolume,
   TracedStrandCloud,
 } from './types';
@@ -544,7 +548,10 @@ function writeAlembicCurveObject(
  * Selects active render strands and ensures every non-empty `groom_group_id` (`0..4`)
  * has a well-distributed set of simulation guide curves (`groom_guide = 1`) for UE5 Chaos Groom.
  */
-function collectRenderAndGuideStrands(cloud: TracedStrandCloud): {
+function collectRenderAndGuideStrands(
+  cloud: TracedStrandCloud,
+  allowedSet: Set<number> | null = null
+): {
   renderIndices: number[];
   guideIndices: number[];
 } {
@@ -556,6 +563,7 @@ function collectRenderAndGuideStrands(cloud: TracedStrandCloud): {
   for (let s = 0; s < cloud.strandCount; s++) {
     if (activeMask && activeMask[s] === 0) continue;
     const gid = Math.min(4, Math.max(0, cloud.strandGroupIds[s] ?? 0));
+    if (allowedSet && !allowedSet.has(gid)) continue;
     renderIndices.push(s);
     byGroup[gid].push(s);
     if (cloud.strandGuideFlags[s]) {
@@ -617,6 +625,8 @@ export interface AlembicExportOptions {
   baseStrandWidth?: number;
   tipTaperPower?: number;
   guidesOnly?: boolean;
+  /** Independent export group filter (e.g. 'scalpOnly' -> group 0 only, excluding mustache & beard) */
+  allowedGroups?: GroomExportFilter | readonly number[] | null;
 }
 
 /**
@@ -640,10 +650,16 @@ export function serializeStrandCloudToAlembicBytes(
   const tipTaperPower = options.tipTaperPower ?? 0.68;
   const guidesOnly = options.guidesOnly ?? false;
   const sourceName = options.sourceName ?? 'Mesh2Hair';
+  const allowedSet = resolveExportAllowedGroupIds(options.allowedGroups);
 
-  const { renderIndices, guideIndices } = collectRenderAndGuideStrands(cloud);
+  const { renderIndices, guideIndices } = collectRenderAndGuideStrands(
+    cloud,
+    allowedSet
+  );
   if (renderIndices.length === 0) {
-    throw new Error('Cannot export empty hair strand cloud to Alembic (.abc).');
+    throw new Error(
+      'No active hair strands match the selected export group filter for Alembic (.abc).'
+    );
   }
 
   const w = new OgawaArchiveWriter();

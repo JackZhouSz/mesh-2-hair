@@ -293,6 +293,23 @@ export interface TranslationCatalog {
         ue5MetaHumanCentimeters: string;
         threeYUpNormalized: string;
       };
+      exportFilterLabel: string;
+      exportCurvesCountSuffix: string;
+      exportPresets: {
+        allHair: string;
+        scalpOnly: string;
+        facialOnly: string;
+        custom: string;
+      };
+      exportGroups: {
+        headHair: string;
+        mustache: string;
+        beard: string;
+        stubble: string;
+        eyebrows: string;
+        mannequinGlb: string;
+      };
+      exportFilterEmptyHint: string;
       exportAbcBtn: string;
       exportAbcTitle: string;
       exportBundleBtn: string;

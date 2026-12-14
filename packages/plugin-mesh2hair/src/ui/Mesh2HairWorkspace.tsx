@@ -36,8 +36,10 @@ import {
   createDefaultChaosPhysicsConfig,
   createDefaultGroomSculptConfig,
   createDefaultPipelineConfig,
+  createGroomExportFilter,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
+  type GroomExportFilter,
   type GroomSculptConfig,
   type GroomSculptToolId,
   type HairRootPoint,
@@ -237,6 +239,9 @@ export function Mesh2HairWorkspace({
   const [sculptShelfOpen, setSculptShelfOpen] = useState(true);
   const [exportSpace, setExportSpace] =
     useState<GroomCoordinateSpace>('blenderZUpMeters');
+  const [exportFilter, setExportFilter] = useState<GroomExportFilter>(() =>
+    createGroomExportFilter('allHair')
+  );
 
   // Direct imperative DOM refs for zero-latency 120Hz brush cursor & scissors cut-line overlay
   const sculptOverlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -1318,79 +1323,120 @@ export function Mesh2HairWorkspace({
       .replace(/\s+/g, '_');
   }, [stats?.modelName]);
 
+  const getExportGroupSuffix = useCallback(() => {
+    if (exportFilter.preset === 'scalpOnly') return '-scalp-only';
+    if (exportFilter.preset === 'facialOnly') return '-facial-only';
+    if (exportFilter.preset === 'custom') return '-filtered';
+    return '';
+  }, [exportFilter.preset]);
+
   const handleExportGLB = useCallback(async () => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     setExportingGlb(true);
     try {
-      const blob = await hairApi.exportHairGLB(false);
-      triggerBlobDownload(blob, `${getCleanBaseName()}-hair-only.glb`);
+      const blob = await hairApi.exportHairGLB(exportFilter);
+      const groupTag = getExportGroupSuffix();
+      const glbSuffix =
+        exportFilter.preset === 'scalpOnly'
+          ? '-scalp-only.glb'
+          : exportFilter.includeMannequin
+            ? `${groupTag}-with-mannequin.glb`
+            : `${groupTag || '-hair-only'}.glb`;
+      triggerBlobDownload(blob, `${getCleanBaseName()}${glbSuffix}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t.app.errorExportGlb);
     } finally {
       setExportingGlb(false);
     }
-  }, [getCleanBaseName, t.app.errorExportGlb]);
+  }, [exportFilter, getCleanBaseName, getExportGroupSuffix, t.app.errorExportGlb]);
 
   const handleExportCurvesJSON = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const doc = hairApi.exportCurvesJSON(exportSpace);
+      const doc = hairApi.exportCurvesJSON(exportSpace, exportFilter);
       const blob = new Blob([JSON.stringify(doc, null, 2)], {
         type: 'application/json',
       });
-      triggerBlobDownload(blob, `${getCleanBaseName()}-groom-curves.json`);
+      triggerBlobDownload(
+        blob,
+        `${getCleanBaseName()}${getExportGroupSuffix()}-groom-curves.json`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : t.app.errorExportCurvesJson
       );
     }
-  }, [exportSpace, getCleanBaseName, t.app.errorExportCurvesJson]);
+  }, [
+    exportFilter,
+    exportSpace,
+    getCleanBaseName,
+    getExportGroupSuffix,
+    t.app.errorExportCurvesJson,
+  ]);
 
   const handleExportBlenderOBJ = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const objText = hairApi.exportBlenderCurvesOBJ(exportSpace);
+      const objText = hairApi.exportBlenderCurvesOBJ(exportSpace, exportFilter);
       const blob = new Blob([objText], { type: 'text/plain;charset=utf-8' });
-      triggerBlobDownload(blob, `${getCleanBaseName()}-blender-curves.obj`);
+      triggerBlobDownload(
+        blob,
+        `${getCleanBaseName()}${getExportGroupSuffix()}-blender-curves.obj`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : t.app.errorExportBlenderObj
       );
     }
-  }, [exportSpace, getCleanBaseName, t.app.errorExportBlenderObj]);
+  }, [
+    exportFilter,
+    exportSpace,
+    getCleanBaseName,
+    getExportGroupSuffix,
+    t.app.errorExportBlenderObj,
+  ]);
 
   const handleExportAlembic = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const abcBlob = hairApi.exportGroomAlembic(exportSpace);
+      const abcBlob = hairApi.exportGroomAlembic(exportSpace, exportFilter);
+      const groupTag = getExportGroupSuffix();
       const suffix =
         exportSpace === 'ue5MetaHumanCentimeters'
           ? '-ue5-groom.abc'
           : exportSpace === 'blenderZUpMeters'
             ? '-blender-groom.abc'
             : '-groom.abc';
-      triggerBlobDownload(abcBlob, `${getCleanBaseName()}${suffix}`);
+      triggerBlobDownload(abcBlob, `${getCleanBaseName()}${groupTag}${suffix}`);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : t.app.errorExportAlembic
       );
     }
-  }, [exportSpace, getCleanBaseName, t.app.errorExportAlembic]);
+  }, [
+    exportFilter,
+    exportSpace,
+    getCleanBaseName,
+    getExportGroupSuffix,
+    t.app.errorExportAlembic,
+  ]);
 
   const handleExportMetaHumanBundle = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
       const base = getCleanBaseName();
-      const jsonName = `${base}-groom-curves.json`;
-      const abcName = `${base}-metahuman-groom.abc`;
-      const pyName = `import_${base}_to_metahuman.py`;
+      const groupTag = getExportGroupSuffix();
+      const jsonName = `${base}${groupTag}-groom-curves.json`;
+      const abcName = `${base}${groupTag}-metahuman-groom.abc`;
+      const pyTag = groupTag.replace(/-/g, '_');
+      const pyName = `import_${base}${pyTag}_to_metahuman.py`;
 
-      const doc = hairApi.exportCurvesJSON(exportSpace);
+      const doc = hairApi.exportCurvesJSON(exportSpace, exportFilter);
       const jsonBlob = new Blob([JSON.stringify(doc, null, 2)], {
         type: 'application/json',
       });
@@ -1399,7 +1445,8 @@ export function Mesh2HairWorkspace({
       const pyScript = hairApi.exportBlenderMetaHumanScript(
         jsonName,
         abcName,
-        locale
+        locale,
+        exportFilter
       );
       const pyBlob = new Blob([pyScript], {
         type: 'text/x-python;charset=utf-8',
@@ -1412,7 +1459,14 @@ export function Mesh2HairWorkspace({
         err instanceof Error ? err.message : t.app.errorExportMetaHuman
       );
     }
-  }, [exportSpace, getCleanBaseName, locale, t.app.errorExportMetaHuman]);
+  }, [
+    exportFilter,
+    exportSpace,
+    getCleanBaseName,
+    getExportGroupSuffix,
+    locale,
+    t.app.errorExportMetaHuman,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -2294,6 +2348,7 @@ export function Mesh2HairWorkspace({
       rootEditMode={rootEditMode}
       selectedRootIndex={selectedRootIndex}
       exportSpace={exportSpace}
+      exportFilter={exportFilter}
       activePreset={activePreset}
       activeExample={activeExample}
       stats={stats}
@@ -2324,6 +2379,7 @@ export function Mesh2HairWorkspace({
       onLoadExample={handleLoadExample}
       onUploadFile={handleUploadFile}
       onChangeExportSpace={setExportSpace}
+      onChangeExportFilter={setExportFilter}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}
       onExportBlenderOBJ={handleExportBlenderOBJ}

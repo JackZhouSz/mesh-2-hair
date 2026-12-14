@@ -24,9 +24,13 @@ import {
 import { useI18n } from '../i18n';
 import {
   LIBRARY_STYLE_PRESETS,
+  countFilteredExportStrands,
+  createGroomExportFilter,
+  deriveGroomExportPreset,
   type ChaosPhysicsConfig,
   type CharacterHeadArchetype,
   type GroomCoordinateSpace,
+  type GroomExportFilter,
   type HairGenerationMethod,
   type HairGeometryType,
   type HairStylePresetId,
@@ -51,6 +55,7 @@ interface PropertiesSidebarProps {
   rootEditMode: boolean;
   selectedRootIndex: number;
   exportSpace: GroomCoordinateSpace;
+  exportFilter: GroomExportFilter;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
   stats: HairStats | null;
@@ -79,6 +84,7 @@ interface PropertiesSidebarProps {
   onLoadExample: (exampleId: ExampleModelId) => void;
   onUploadFile: (file: File) => void;
   onChangeExportSpace: (space: GroomCoordinateSpace) => void;
+  onChangeExportFilter: (filter: GroomExportFilter) => void;
   onExportAlembic: () => void;
   onExportMetaHumanBundle: () => void;
   onExportBlenderOBJ: () => void;
@@ -196,6 +202,7 @@ export function PropertiesSidebar({
   rootEditMode,
   selectedRootIndex,
   exportSpace,
+  exportFilter,
   activePreset,
   activeExample,
   stats,
@@ -224,6 +231,7 @@ export function PropertiesSidebar({
   onLoadExample,
   onUploadFile,
   onChangeExportSpace,
+  onChangeExportFilter,
   onExportAlembic,
   onExportMetaHumanBundle,
   onExportBlenderOBJ,
@@ -320,6 +328,35 @@ export function PropertiesSidebar({
     stepIndex < stepItems.length - 1 ? stepItems[stepIndex + 1].id : null;
 
   const isMacroLocksActive = stats?.resolvedGenerationMethod === 'macroLocks';
+
+  const matchingExportCurves = stats
+    ? countFilteredExportStrands(stats.groomStrandCounts, exportFilter)
+    : 0;
+  const canExportCurves = Boolean(stats) && matchingExportCurves > 0;
+  const canExportGlb =
+    Boolean(stats) &&
+    !exportingGlb &&
+    (matchingExportCurves > 0 ||
+      (exportFilter.includeMannequin && exportFilter.preset !== 'scalpOnly'));
+
+  const handleToggleExportGroup = (
+    field: keyof Omit<GroomExportFilter, 'preset'>,
+    checked: boolean
+  ) => {
+    const nextFlags: Omit<GroomExportFilter, 'preset'> = {
+      headHair: exportFilter.headHair,
+      mustache: exportFilter.mustache,
+      beard: exportFilter.beard,
+      stubble: exportFilter.stubble,
+      eyebrows: exportFilter.eyebrows,
+      includeMannequin: exportFilter.includeMannequin,
+      [field]: checked,
+    };
+    onChangeExportFilter({
+      ...nextFlags,
+      preset: deriveGroomExportPreset(nextFlags),
+    });
+  };
 
   const handleCopyConfig = async () => {
     try {
@@ -2479,9 +2516,166 @@ export function PropertiesSidebar({
                 </div>
               </div>
 
+              {/* Independent Export Group Filter (does not alter Step 2/3 silhouette) */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#9aa1ae]">
+                    {t.sidebar.step4.exportFilterLabel}
+                  </span>
+                  <span className="text-[10px] font-mono text-[#c5cbd6]">
+                    {stats
+                      ? `${formatNumber(matchingExportCurves)} ${t.sidebar.step4.exportCurvesCountSuffix}`
+                      : '—'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1 p-1 bg-[#111317] rounded-md">
+                  {(
+                    [
+                      {
+                        id: 'allHair',
+                        label: t.sidebar.step4.exportPresets.allHair,
+                      },
+                      {
+                        id: 'scalpOnly',
+                        label: t.sidebar.step4.exportPresets.scalpOnly,
+                      },
+                      {
+                        id: 'facialOnly',
+                        label: t.sidebar.step4.exportPresets.facialOnly,
+                      },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        onChangeExportFilter(createGroomExportFilter(preset.id))
+                      }
+                      className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        exportFilter.preset === preset.id
+                          ? 'bg-[#f58220] text-[#15171b] font-semibold'
+                          : 'text-[#8e96a4] hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 px-2.5 py-2 bg-[#111317] rounded-md text-[11px] text-[#c5cbd6]">
+                  {(
+                    [
+                      {
+                        field: 'headHair',
+                        label: t.sidebar.step4.exportGroups.headHair,
+                        swatchClass: 'bg-[#f58524]',
+                        count: stats?.groomStrandCounts.headHair ?? 0,
+                        checked: exportFilter.headHair,
+                      },
+                      {
+                        field: 'mustache',
+                        label: t.sidebar.step4.exportGroups.mustache,
+                        swatchClass: 'bg-[#f24570]',
+                        count: stats?.groomStrandCounts.mustache ?? 0,
+                        checked:
+                          exportFilter.preset === 'scalpOnly'
+                            ? false
+                            : exportFilter.mustache,
+                      },
+                      {
+                        field: 'beard',
+                        label: t.sidebar.step4.exportGroups.beard,
+                        swatchClass: 'bg-[#38d18f]',
+                        count: stats?.groomStrandCounts.beard ?? 0,
+                        checked:
+                          exportFilter.preset === 'scalpOnly'
+                            ? false
+                            : exportFilter.beard,
+                      },
+                      {
+                        field: 'stubble',
+                        label: t.sidebar.step4.exportGroups.stubble,
+                        swatchClass: 'bg-[#38bff5]',
+                        count: stats?.groomStrandCounts.stubble ?? 0,
+                        checked:
+                          exportFilter.preset === 'scalpOnly'
+                            ? false
+                            : exportFilter.stubble,
+                      },
+                      {
+                        field: 'eyebrows',
+                        label: t.sidebar.step4.exportGroups.eyebrows,
+                        swatchClass: 'bg-[#b87af9]',
+                        count: stats?.groomStrandCounts.eyebrows ?? 0,
+                        checked:
+                          exportFilter.preset === 'scalpOnly'
+                            ? false
+                            : exportFilter.eyebrows,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <label
+                      key={item.field}
+                      className="flex items-center justify-between gap-1 cursor-pointer select-none"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={item.checked}
+                          onChange={(e) =>
+                            handleToggleExportGroup(
+                              item.field,
+                              e.target.checked
+                            )
+                          }
+                          className="accent-[#f58220]"
+                        />
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${item.swatchClass}`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {stats && (
+                        <span className="text-[10px] font-mono text-[#7c8494]">
+                          {formatNumber(item.count)}
+                        </span>
+                      )}
+                    </label>
+                  ))}
+
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={
+                        exportFilter.preset === 'scalpOnly'
+                          ? false
+                          : exportFilter.includeMannequin
+                      }
+                      onChange={(e) =>
+                        handleToggleExportGroup(
+                          'includeMannequin',
+                          e.target.checked
+                        )
+                      }
+                      className="accent-[#f58220]"
+                    />
+                    <span className="truncate">
+                      {t.sidebar.step4.exportGroups.mannequinGlb}
+                    </span>
+                  </label>
+                </div>
+
+                {stats && matchingExportCurves === 0 && (
+                  <span className="text-[10px] text-[#f58220]">
+                    {t.sidebar.step4.exportFilterEmptyHint}
+                  </span>
+                )}
+              </div>
+
               <button
                 type="button"
-                disabled={!stats}
+                disabled={!canExportCurves}
                 onClick={onExportAlembic}
                 title={t.sidebar.step4.exportAbcTitle}
                 className="py-2.5 px-3 rounded-lg bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 text-xs font-semibold text-[#15171b] flex items-center justify-center gap-2 transition-colors cursor-pointer"
@@ -2492,7 +2686,7 @@ export function PropertiesSidebar({
 
               <button
                 type="button"
-                disabled={!stats}
+                disabled={!canExportCurves}
                 onClick={onExportMetaHumanBundle}
                 className="py-2 px-3 rounded-lg bg-[#26221e] border border-[#f58220]/50 hover:border-[#f58220] disabled:opacity-40 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
@@ -2503,7 +2697,7 @@ export function PropertiesSidebar({
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  disabled={!stats}
+                  disabled={!canExportCurves}
                   onClick={onExportBlenderOBJ}
                   title={t.sidebar.step4.exportObjTitle}
                   className="py-2 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
@@ -2514,7 +2708,7 @@ export function PropertiesSidebar({
 
                 <button
                   type="button"
-                  disabled={exportingGlb || !stats}
+                  disabled={!canExportGlb}
                   onClick={onExportGLB}
                   title={t.sidebar.step4.exportGlbTitle}
                   className="py-2 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
@@ -2527,7 +2721,7 @@ export function PropertiesSidebar({
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  disabled={!stats}
+                  disabled={!canExportCurves}
                   onClick={onExportCurvesJSON}
                   className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] disabled:opacity-40 text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
@@ -2556,8 +2750,8 @@ export function PropertiesSidebar({
 
               <p className="text-[11px] text-[#8e96a4] leading-relaxed">
                 {t.sidebar.step4.scriptNotePart1}{' '}
-                <span className="text-[#d2d7e0]">
-                  import_groom_to_metahuman.py
+                <span className="text-[#d2d7e0] font-mono">
+                  import_&lt;model&gt;_to_metahuman.py
                 </span>{' '}
                 {t.sidebar.step4.scriptNotePart2}
                 <span className="font-mono">bpy.data.hair_curves</span>
@@ -2603,7 +2797,7 @@ export function PropertiesSidebar({
         ) : (
           <button
             type="button"
-            disabled={!stats}
+            disabled={!canExportCurves}
             onClick={onExportMetaHumanBundle}
             className="px-3.5 py-1.5 rounded-md bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 text-xs font-semibold text-[#15171b] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
           >

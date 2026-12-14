@@ -1,6 +1,7 @@
 import type {
   ChaosPhysicsConfig,
   GroomCoordinateSpace,
+  GroomExportFilter,
   GroomGroupStrandCounts,
   GroomSculptConfig,
   GroomSculptToolId,
@@ -151,15 +152,25 @@ export interface Mesh2HairPluginController {
   updatePhysicsConfig(nextPhysics: ChaosPhysicsConfig): void;
   triggerPhysicsImpulse(): void;
   resetPhysicsState(): void;
-  exportHairGLB(includeMannequin?: boolean): Promise<Blob>;
+  exportHairGLB(
+    filterOrIncludeMannequin?: boolean | GroomExportFilter
+  ): Promise<Blob>;
   exportCurvesJSON(
-    coordinateSpace?: GroomCoordinateSpace
+    coordinateSpace?: GroomCoordinateSpace,
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): SerializedHairCurveDocument;
-  exportBlenderCurvesOBJ(coordinateSpace?: GroomCoordinateSpace): string;
+  exportBlenderCurvesOBJ(
+    coordinateSpace?: GroomCoordinateSpace,
+    exportFilter?: GroomExportFilter | readonly number[] | null
+  ): string;
   exportBlenderMetaHumanScript(
     jsonFilename: string,
     abcFilename: string,
-    locale?: 'en' | 'ru'
+    locale?: 'en' | 'ru',
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): string;
-  exportGroomAlembic(coordinateSpace?: GroomCoordinateSpace): Blob;
+  exportGroomAlembic(
+    coordinateSpace?: GroomCoordinateSpace,
+    exportFilter?: GroomExportFilter | readonly number[] | null
+  ): Blob;
 }

@@ -4,6 +4,7 @@ import { serializeStrandCloudToAlembicBlob } from './alembicExporter';
 import {
   type SerializedHairCurveDocument,
   buildBlenderMetaHumanPythonScript,
+  resolveExportAllowedGroupIds,
   serializeStrandCloudToBlenderOBJ,
   serializeStrandCloudToJSON,
 } from './serializers';
@@ -22,6 +23,8 @@ import {
 import type {
   AnalyzedSurface,
   GeometryBuildConfig,
+  GroomCoordinateSpace,
+  GroomExportFilter,
   Mesh2HairBuildOutput,
   Mesh2HairPipelineConfig,
   SegmentationConfig,
@@ -180,11 +183,13 @@ export class Mesh2HairPipeline {
   }
 
   public buildCleanExportGeometry(
-    geoConfig: GeometryBuildConfig
+    geoConfig: GeometryBuildConfig,
+    allowedGroups?: GroomExportFilter | readonly number[] | null
   ): THREE.BufferGeometry {
     if (!this.strands) return new THREE.BufferGeometry();
     return buildHairBufferGeometry(this.strands, geoConfig, {
       skipInactive: true,
+      allowedGroupIds: resolveExportAllowedGroupIds(allowedGroups),
     });
   }
 
@@ -445,12 +450,14 @@ export class Mesh2HairPipeline {
   }
 
   /**
-   * Exports the headless 3D strand curve cloud to a portable `mesh2hair.curves.v3` JSON structure.
+   * Exports the headless 3D strand curve cloud to a portable `mesh2hair.curves.v3` JSON structure,
+   * respecting the independent `allowedGroups` export filter without modifying the scene groom.
    */
   public exportCurvesJSON(
     maxStrands = 50000,
-    coordinateSpace: import('./types').GroomCoordinateSpace = 'blenderZUpMeters',
-    baseStrandWidth = 0.008
+    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
+    baseStrandWidth = 0.008,
+    allowedGroups?: GroomExportFilter | readonly number[] | null
   ): SerializedHairCurveDocument {
     if (!this.strands) {
       throw new Error(
@@ -463,7 +470,8 @@ export class Mesh2HairPipeline {
       maxStrands,
       this.volume,
       coordinateSpace,
-      baseStrandWidth
+      baseStrandWidth,
+      allowedGroups
     );
   }
 
@@ -472,7 +480,8 @@ export class Mesh2HairPipeline {
    * `groom_group_id` and `groom_guide` for direct plugin-free import into Blender, Houdini, or Maya.
    */
   public exportBlenderCurvesOBJ(
-    coordinateSpace: import('./types').GroomCoordinateSpace = 'blenderZUpMeters'
+    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
+    allowedGroups?: GroomExportFilter | readonly number[] | null
   ): string {
     if (!this.strands) {
       throw new Error(
@@ -483,30 +492,39 @@ export class Mesh2HairPipeline {
       this.strands,
       this.volume,
       coordinateSpace,
-      this.surface?.name ?? 'model'
+      this.surface?.name ?? 'model',
+      allowedGroups
     );
   }
 
   /**
-   * Generates a ready-to-run Blender 3.6 / 4.x Python script (`bpy.data.hair_curves`)
-   * that stamps UE5 MetaHuman Groom attributes and exports an Unreal-ready `.abc` Alembic Groom.
+   * Generates a ready-to-run Blender 3.6 / 4.x+ Python script (`bpy.data.hair_curves`)
+   * that stamps UE5 MetaHuman Groom attributes (`groom_root_uv` as FLOAT2), enforces `allowedGroups`,
+   * documents metadata-only `surface` / `surface_uv_map` assignment, and exports a curves-only `.abc`.
    */
   public exportBlenderMetaHumanScript(
     jsonFilename: string,
     abcFilename: string,
-    locale: 'en' | 'ru' = 'en'
+    locale: 'en' | 'ru' = 'en',
+    allowedGroups?: GroomExportFilter | readonly number[] | null
   ): string {
-    return buildBlenderMetaHumanPythonScript(jsonFilename, abcFilename, locale);
+    return buildBlenderMetaHumanPythonScript(
+      jsonFilename,
+      abcFilename,
+      locale,
+      allowedGroups
+    );
   }
 
   /**
    * Exports a binary Ogawa v1 `.abc` Alembic Groom directly in the browser (zero Blender/Python intermediate step)
-   * conforming to Epic Games' Unreal Engine 5 Groom Spec v1.5 and Blender 4.x/5.x Alembic curve import.
+   * conforming to Epic Games' Unreal Engine 5 Groom Spec v1.5 and respecting `allowedGroups`.
    */
   public exportGroomAlembic(
-    coordinateSpace: import('./types').GroomCoordinateSpace = 'ue5MetaHumanCentimeters',
+    coordinateSpace: GroomCoordinateSpace = 'ue5MetaHumanCentimeters',
     baseStrandWidth = 0.0165,
-    tipTaperPower = 0.68
+    tipTaperPower = 0.68,
+    allowedGroups?: GroomExportFilter | readonly number[] | null
   ): Blob {
     if (!this.strands) {
       throw new Error(
@@ -519,6 +537,7 @@ export class Mesh2HairPipeline {
       sourceName: this.surface?.name ?? 'model',
       baseStrandWidth,
       tipTaperPower,
+      allowedGroups,
     });
   }
 

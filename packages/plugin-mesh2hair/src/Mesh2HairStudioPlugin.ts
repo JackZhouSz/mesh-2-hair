@@ -23,6 +23,7 @@ import {
   updateHairShaderUniforms,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
+  type GroomExportFilter,
   type GroomSculptConfig,
   type HairRootPoint,
   type HairShaderConfig,
@@ -2022,40 +2023,67 @@ class Mesh2HairPluginRuntime
   // Multi-Format Groom Exporters (.glb, .json, .obj, .abc, MetaHuman Python)
   // ============================================================================
 
-  public async exportHairGLB(includeMannequin = false): Promise<Blob> {
+  public async exportHairGLB(
+    filterOrIncludeMannequin: boolean | GroomExportFilter = false
+  ): Promise<Blob> {
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
+    const isFilterObj =
+      typeof filterOrIncludeMannequin === 'object' &&
+      filterOrIncludeMannequin !== null;
+    const exportFilter = isFilterObj ? filterOrIncludeMannequin : null;
+    // Scalp Only strictly excludes mannequin as well as mustache/beard/facial hair
+    const includeMannequin = isFilterObj
+      ? exportFilter!.preset !== 'scalpOnly' &&
+        Boolean(exportFilter!.includeMannequin)
+      : Boolean(filterOrIncludeMannequin);
+
     const exportRoot = new THREE.Group();
     exportRoot.name = 'Mesh2HairExport';
 
     const srcGeo = this.pipeline.buildCleanExportGeometry(
-      this.currentConfig.geometry
+      this.currentConfig.geometry,
+      exportFilter
     );
-    const cleanGeo = new THREE.BufferGeometry();
     const pos = srcGeo.getAttribute('position');
-    const norm = srcGeo.getAttribute('normal');
-    const uvAttr = srcGeo.getAttribute('uv');
-    const col = srcGeo.getAttribute('color');
-    const idx = srcGeo.getIndex();
+    const hasHairVertices = Boolean(pos && pos.count > 0);
 
-    if (pos) cleanGeo.setAttribute('position', pos.clone());
-    if (norm) cleanGeo.setAttribute('normal', norm.clone());
-    if (uvAttr) cleanGeo.setAttribute('uv', uvAttr.clone());
-    if (col) cleanGeo.setAttribute('color', col.clone());
-    if (idx) cleanGeo.setIndex(idx.clone());
+    if (!hasHairVertices && !includeMannequin) {
+      srcGeo.dispose();
+      throw new Error(
+        'No active hair strands match the selected export group filter.'
+      );
+    }
+
+    let cleanGeo: THREE.BufferGeometry | null = null;
+    let stdHairMat: THREE.MeshStandardMaterial | null = null;
+
+    if (hasHairVertices) {
+      cleanGeo = new THREE.BufferGeometry();
+      const norm = srcGeo.getAttribute('normal');
+      const uvAttr = srcGeo.getAttribute('uv');
+      const col = srcGeo.getAttribute('color');
+      const idx = srcGeo.getIndex();
+
+      if (pos) cleanGeo.setAttribute('position', pos.clone());
+      if (norm) cleanGeo.setAttribute('normal', norm.clone());
+      if (uvAttr) cleanGeo.setAttribute('uv', uvAttr.clone());
+      if (col) cleanGeo.setAttribute('color', col.clone());
+      if (idx) cleanGeo.setIndex(idx.clone());
+
+      stdHairMat = new THREE.MeshStandardMaterial({
+        name: 'StylizedHairVertexColor',
+        vertexColors: true,
+        roughness: 0.56,
+        metalness: 0.04,
+        side: THREE.DoubleSide,
+      });
+      const hairExportMesh = new THREE.Mesh(cleanGeo, stdHairMat);
+      hairExportMesh.name = 'StylizedHair';
+      exportRoot.add(hairExportMesh);
+    }
     srcGeo.dispose();
-
-    const stdHairMat = new THREE.MeshStandardMaterial({
-      name: 'StylizedHairVertexColor',
-      vertexColors: true,
-      roughness: 0.56,
-      metalness: 0.04,
-      side: THREE.DoubleSide,
-    });
-    const hairExportMesh = new THREE.Mesh(cleanGeo, stdHairMat);
-    hairExportMesh.name = 'StylizedHair';
-    exportRoot.add(hairExportMesh);
 
     if (includeMannequin) {
       const baseExport = new THREE.Mesh(
@@ -2087,14 +2115,15 @@ class Mesh2HairPluginRuntime
       );
     });
 
-    cleanGeo.dispose();
-    stdHairMat.dispose();
+    cleanGeo?.dispose();
+    stdHairMat?.dispose();
 
     return new Blob([arrayBuffer], { type: 'model/gltf-binary' });
   }
 
   public exportCurvesJSON(
-    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters'
+    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): SerializedHairCurveDocument {
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
@@ -2102,33 +2131,38 @@ class Mesh2HairPluginRuntime
     return this.pipeline.exportCurvesJSON(
       50000,
       coordinateSpace,
-      this.currentConfig.geometry.strandWidth
+      this.currentConfig.geometry.strandWidth,
+      exportFilter
     );
   }
 
   public exportBlenderCurvesOBJ(
-    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters'
+    coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): string {
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
     }
-    return this.pipeline.exportBlenderCurvesOBJ(coordinateSpace);
+    return this.pipeline.exportBlenderCurvesOBJ(coordinateSpace, exportFilter);
   }
 
   public exportBlenderMetaHumanScript(
     jsonFilename: string,
     abcFilename: string,
-    locale: 'en' | 'ru' = 'en'
+    locale: 'en' | 'ru' = 'en',
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): string {
     return this.pipeline.exportBlenderMetaHumanScript(
       jsonFilename,
       abcFilename,
-      locale
+      locale,
+      exportFilter
     );
   }
 
   public exportGroomAlembic(
-    coordinateSpace: GroomCoordinateSpace = 'ue5MetaHumanCentimeters'
+    coordinateSpace: GroomCoordinateSpace = 'ue5MetaHumanCentimeters',
+    exportFilter?: GroomExportFilter | readonly number[] | null
   ): Blob {
     if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
       this.pipeline.run(this.currentConfig);
@@ -2136,7 +2170,8 @@ class Mesh2HairPluginRuntime
     return this.pipeline.exportGroomAlembic(
       coordinateSpace,
       this.currentConfig.geometry.strandWidth,
-      this.currentConfig.geometry.tipTaperPower ?? 0.68
+      this.currentConfig.geometry.tipTaperPower ?? 0.68,
+      exportFilter
     );
   }
 

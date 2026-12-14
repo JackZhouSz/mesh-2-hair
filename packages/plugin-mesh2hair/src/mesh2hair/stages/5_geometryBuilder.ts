@@ -108,7 +108,10 @@ function getFacialBristleProfile(colsPerRing: number): [number, number, number][
 export function buildHairBufferGeometry(
   cloud: TracedStrandCloud,
   config: GeometryBuildConfig,
-  options?: { skipInactive?: boolean }
+  options?: {
+    skipInactive?: boolean;
+    allowedGroupIds?: ReadonlySet<number> | null;
+  }
 ): THREE.BufferGeometry {
   const { strandCount, pointsPerStrand } = cloud;
   if (strandCount === 0 || pointsPerStrand < 2) {
@@ -116,14 +119,18 @@ export function buildHairBufferGeometry(
   }
 
   const skipInactive = Boolean(options?.skipInactive && cloud.strandActive);
+  const allowedGroupIds = options?.allowedGroupIds ?? null;
   const activeMask = cloud.strandActive;
 
   let buildStrandIndices: number[] | null = null;
   let effectiveStrandCount = strandCount;
-  if (skipInactive && activeMask) {
+  if ((skipInactive && activeMask) || allowedGroupIds) {
     buildStrandIndices = [];
     for (let s = 0; s < strandCount; s++) {
-      if (activeMask[s] !== 0) buildStrandIndices.push(s);
+      if (skipInactive && activeMask && activeMask[s] === 0) continue;
+      const gid = Math.min(4, Math.max(0, cloud.strandGroupIds?.[s] ?? 0));
+      if (allowedGroupIds && !allowedGroupIds.has(gid)) continue;
+      buildStrandIndices.push(s);
     }
     effectiveStrandCount = buildStrandIndices.length;
     if (effectiveStrandCount === 0) {

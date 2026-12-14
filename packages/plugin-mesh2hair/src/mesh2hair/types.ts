@@ -645,6 +645,36 @@ export interface GroomGroupStrandCounts {
   guides: number;
 }
 
+/** Semantic UE5 / MetaHuman groom_group_id: 0=head_hair, 1=mustache, 2=beard, 3=stubble, 4=eyebrows */
+export type GroomGroupId = 0 | 1 | 2 | 3 | 4;
+
+export type GroomExportPresetId =
+  | 'allHair'
+  | 'scalpOnly'
+  | 'facialOnly'
+  | 'custom';
+
+/**
+ * Independent export-time group filter for .ABC, Blender Bundle (.JSON + .PY), .OBJ, .JSON, and .GLB.
+ * Filters exported curves/meshes at serialization time without re-running segmentation or strand tracing,
+ * preserving the exact generated groom silhouette in the scene.
+ */
+export interface GroomExportFilter {
+  preset: GroomExportPresetId;
+  /** groom_group_id = 0 (head_hair / scalp) */
+  headHair: boolean;
+  /** groom_group_id = 1 (mustache) */
+  mustache: boolean;
+  /** groom_group_id = 2 (beard) */
+  beard: boolean;
+  /** groom_group_id = 3 (stubble) */
+  stubble: boolean;
+  /** groom_group_id = 4 (eyebrows) */
+  eyebrows: boolean;
+  /** Include reconstructed head mannequin mesh in .GLB export (always false in 'scalpOnly'; never included in .abc or Blender Hair Curves) */
+  includeMannequin: boolean;
+}
+
 export interface Mesh2HairBuildOutput {
   surface: AnalyzedSurface;
   volume: SegmentedHairVolume;

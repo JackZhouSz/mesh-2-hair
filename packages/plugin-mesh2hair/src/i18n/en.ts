@@ -300,23 +300,43 @@ export const en: TranslationCatalog = {
         ue5MetaHumanCentimeters: 'UE5 MetaHuman (Z-Up, cm)',
         threeYUpNormalized: 'Three.js (Y-Up)',
       },
+      exportFilterLabel: 'Export Group Filter (Preserves Scene Silhouette)',
+      exportCurvesCountSuffix: 'curves',
+      exportPresets: {
+        allHair: 'All Hair',
+        scalpOnly: 'Scalp Only',
+        facialOnly: 'Facial Only',
+        custom: 'Custom',
+      },
+      exportGroups: {
+        headHair: 'Scalp',
+        mustache: 'Mustache',
+        beard: 'Beard',
+        stubble: 'Stubble',
+        eyebrows: 'Eyebrows',
+        mannequinGlb: 'Mannequin (.GLB)',
+      },
+      exportFilterEmptyHint: 'Select at least one hair group to export curves.',
       exportAbcBtn: 'Direct Groom .ABC (UE5 / Blender)',
       exportAbcTitle:
-        'Browser-native binary Ogawa v1 Alembic (.abc) with UE5 Groom v1.5 schema (Guides + RenderStrands, groom_group_id 0–4, groom_root_uv, groom_width) — zero Blender Python required',
+        'Browser-native binary Ogawa v1 Alembic (.abc) with UE5 Groom v1.5 schema (Guides + RenderStrands, filtered groom_group_id, FLOAT2 groom_root_uv, groom_width) — zero Blender Python required',
       exportBundleBtn: 'Blender → UE5 MetaHuman Bundle (.JSON + .PY)',
       exportObjBtn: 'Curves .OBJ',
       exportObjTitle:
-        'Standard Wavefront .OBJ polylines grouped by groom_group_id for direct plugin-free Blender import',
+        'Standard Wavefront .OBJ polylines filtered by selected groom groups for direct plugin-free Blender import',
       exportGlbBtn: 'Mesh .GLB',
-      exportGlbTitle: 'Polygonal 3D hair geometry with vertex colors (no mannequin)',
+      exportGlbTitle:
+        'Polygonal 3D hair geometry filtered by selected groups (includes mannequin only if Mannequin (.GLB) is enabled)',
       exportJsonBtn: 'Only .JSON',
       copiedBtn: 'Copied',
       sdkConfigBtn: 'SDK Config',
       scriptNotePart1: 'Script',
       scriptNotePart2: 'creates native Blender 4.x hair curves (',
       scriptNotePart3: '), writes',
-      scriptNotePart4: 'attributes, and exports a ready-to-use',
-      scriptNotePart5: 'Alembic Groom for MetaHuman.',
+      scriptNotePart4:
+        '(FLOAT2) attributes, exports curves-only',
+      scriptNotePart5:
+        'Alembic (if a mesh is selected in Blender, only surface & UV map name metadata are assigned without snapping or recomputing roots; bind to SkeletalMesh via UE5 GroomBindingAsset).',
     },
     footer: {
       back: 'Back',
