@@ -217,10 +217,10 @@ export function recomputeSingleStrandFrames(
     prevSy = sy;
     prevSz = sz;
 
-    // fiberNormal = tangent x side (matches Stage 4 right-handed frame)
-    let fnx = ty * sz - tz * sy;
-    let fny = tz * sx - tx * sz;
-    let fnz = tx * sy - ty * sx;
+    // Stage 4 builds side = tangent × fiberNormal, so fiberNormal = side × tangent.
+    const fnx = sy * tz - sz * ty;
+    const fny = sz * tx - sx * tz;
+    const fnz = sx * ty - sy * tx;
     const fnl = Math.hypot(fnx, fny, fnz) || 1;
     fNorm[idx] = fnx / fnl;
     fNorm[idx + 1] = fny / fnl;

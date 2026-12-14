@@ -305,13 +305,14 @@ export function buildHairBufferGeometry(
         const c = ring1 + c0;
         const d = ring1 + c1;
 
+        // Wind across the profile before advancing along the strand so side × tangent points out.
         indexArr[idxPtr++] = a;
-        indexArr[idxPtr++] = c;
         indexArr[idxPtr++] = b;
+        indexArr[idxPtr++] = c;
 
         indexArr[idxPtr++] = b;
-        indexArr[idxPtr++] = c;
         indexArr[idxPtr++] = d;
+        indexArr[idxPtr++] = c;
       }
     }
   }
