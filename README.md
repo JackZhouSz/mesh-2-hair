@@ -142,17 +142,19 @@ Real-time **120 Hz** screen-projected 3D curve grooming (`StrandSculptEngine.ts`
 
 ---
 
-## 📦 Production Export Formats & Independent Group Filter
+## 📦 Production Export Formats, Group Filter & Shared UE5 Export Transform
 
-All export formats share an **Independent Export Group Filter** (`All Hair`, `Scalp Only`, `Facial Only`, or `Custom` per-zone toggles for `0: head_hair`, `1: mustache`, `2: beard`, `3: stubble`, `4: eyebrows`, plus optional `Mannequin (.GLB)`). Changing export groups **never** re-runs segmentation or strand tracing, preserving the exact sculpted groom silhouette while letting you export e.g. **`Scalp Only`** (`groom_group_id = 0` only — excluding mustache, beard, stubble, eyebrows, and any mannequin mesh).
+All export formats share two non-destructive export controls in **Step 4** that **never** re-run segmentation or alter the sculpted groom silhouette:
+1. **Independent Export Group Filter** (`All Hair`, `Scalp Only`, `Facial Only`, or `Custom` per-zone toggles for `0: head_hair`, `1: mustache`, `2: beard`, `3: stubble`, `4: eyebrows`, plus optional `Mannequin (.GLB)`). For example, **`Scalp Only`** exports `groom_group_id = 0` exclusively — excluding mustache, beard, stubble, eyebrows, and any mannequin mesh.
+2. **Shared UE5 Export Transform & Live 3D Export Preview** (`Scale = 1.00×`, `Offset XYZ = 0, 0, 0 cm` by default): calibrates custom characters taller or shorter than the baseline MetaHuman neck/head rig (`Pivot Z = 150 cm`) in a single canonical **UE5 Z-Up (`cm`)** axis frame (`+X` Forward / Nose, `+Y` Right Ear, `+Z` Up / Crown). Applied identically to **render strands (`groom_guide = 0`) and simulation guides (`groom_guide = 1`)** across **Direct `.ABC`** and **Blender → UE5 MetaHuman Bundle (`.JSON` + `.PY`)**, with a live 3D viewport preview showing transformed strands, guide curves, UE5 pivot axes, and real-time `cm` bounding boxes against the stationary baseline mannequin.
 
 | Format | Target Pipeline & Specification |
 | :--- | :--- |
-| **Alembic Groom (`.abc`)** | **Zero-dependency native binary Ogawa v1 writer** (`alembicExporter.ts`). Serializes `AbcGeom::ICurves` (`/Groom/Guides` + `/Groom/RenderStrands`) conforming to **Unreal Engine 5 Groom Import Spec v1.5** with per-curve `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_root_uv` (`FLOAT2` / 2D `[u, v]`), and per-vertex `groom_width` & `groom_color`. Drag-and-drop directly into **UE 5.1–5.5+**. |
-| **Blender → UE5 MetaHuman Bundle (`.json` + `.py`)** | Exports `mesh2hair.curves.v3` JSON paired with a Blender 3.6 / 4.x+ Python importer (`import_<model>_to_metahuman.py`) that builds native `bpy.data.hair_curves`, writes `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_width` (`FLOAT`), `groom_color` (`FLOAT_COLOR`), and **`groom_root_uv` as 2D `FLOAT2`** on the `CURVE` domain, deselects all scene meshes/mannequins, and exports a curves-only `.abc` for UE5 `GroomBindingAsset`. *(Note: if a `MESH` is active in Blender when running the script, it assigns `curve_data.surface` and `curve_data.surface_uv_map` as metadata references only — it does **not** snap/reproject 3D root positions onto that mesh or recompute `groom_root_uv` / `surface_uv_coordinate`. Use Blender's `Curves → Snap / Attach Hair Curves to Surface` for Blender surface deformation, or UE5 `GroomBindingAsset` for SkeletalMesh binding.)* |
-| **Wavefront Polylines (`.obj`)** | Grouped `v` + `l` curve polylines (`g head_hair`, `g mustache`, `g beard`, `g stubble`, `g eyebrows`) filtered by the active Export Group Filter for **Blender 4.x**, Houdini, Maya, and Cinema 4D. |
-| **Curves JSON v3 (`.json`)** | Filtered `mesh2hair.curves.v3` document containing 3D control points, 2D `groom_root_uv` (`[u, v]`), physical widths, linear RGB melanin colors, and `exportedGroupIds`. |
-| **3D Mesh (`.glb`)** | Exports polygonal hair geometry (`V-Locks`, `Ribbons`, `Strands`, or `3D Tubes`) filtered by selected export groups, optionally paired with the despilled reconstructed head mannequin (`MannequinHead` is always excluded in `Scalp Only` mode). |
+| **Alembic Groom (`.abc`)** | **Zero-dependency native binary Ogawa v1 writer** (`alembicExporter.ts`). Serializes `AbcGeom::ICurves` (`/Groom/Guides` + `/Groom/RenderStrands`) conforming to **Unreal Engine 5 Groom Import Spec v1.5** with per-curve `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_root_uv` (`FLOAT2` / 2D `[u, v]`), and per-vertex `groom_width` & `groom_color` (including the shared UE5 Export Transform). Drag-and-drop directly into **UE 5.1–5.5+**. |
+| **Blender → UE5 MetaHuman Bundle (`.json` + `.py`)** | Exports `mesh2hair.curves.v3` JSON paired with a Blender 3.6 / 4.x+ Python importer (`import_<model>_to_metahuman.py`) that builds native `bpy.data.hair_curves` with the exact same UE5 Export Transform baked into strands and guides, writes `groom_group_id` (`INT`), `groom_guide` (`INT`), `groom_width` (`FLOAT`, in UE5 `cm`), `groom_color` (`FLOAT_COLOR`), and **`groom_root_uv` as 2D `FLOAT2`** on the `CURVE` domain, deselects all scene meshes/mannequins, and exports a curves-only `.abc` matching Direct `.ABC`. *(Note: if a `MESH` is active in Blender when running the script, it assigns `curve_data.surface` and `curve_data.surface_uv_map` as metadata references only — it does **not** snap/reproject 3D root positions onto that mesh or recompute `groom_root_uv` / `surface_uv_coordinate`. Use Blender's `Curves → Snap / Attach Hair Curves to Surface` for Blender surface deformation, or UE5 `GroomBindingAsset` for SkeletalMesh binding.)* |
+| **Wavefront Polylines (`.obj`)** | Grouped `v` + `l` curve polylines (`g head_hair`, `g mustache`, `g beard`, `g stubble`, `g eyebrows`) filtered by the active Export Group Filter and transformed by the shared UE5 Export Transform for **Blender 4.x**, Houdini, Maya, and Cinema 4D. |
+| **Curves JSON v3 (`.json`)** | Filtered `mesh2hair.curves.v3` document containing 3D control points, 2D `groom_root_uv` (`[u, v]`), scaled physical widths, linear RGB melanin colors, `exportedGroupIds`, and `exportTransform` metadata. |
+| **3D Mesh (`.glb`)** | Exports polygonal hair geometry (`V-Locks`, `Ribbons`, `Strands`, or `3D Tubes`) filtered by selected export groups and transformed by the shared UE5 Export Transform, optionally paired with the despilled reconstructed head mannequin (`MannequinHead` is always excluded in `Scalp Only` mode). |
 
 ---
 
@@ -193,6 +195,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   convertMeshToHair,
+  createDefaultGroomExportTransform,
   createGroomExportFilter,
   createStylizedHairMaterial,
   serializeStrandCloudToAlembicBytes,
@@ -212,14 +215,20 @@ const hairMaterial = createStylizedHairMaterial();
 scene.add(new THREE.Mesh(result.mannequinGeometry, new THREE.MeshStandardMaterial()));
 scene.add(new THREE.Mesh(result.hairGeometry, hairMaterial));
 
-// Export binary Ogawa Alembic (.abc) filtered to Scalp Only (excludes mustache, beard & mannequin)
-// without re-running segmentation or altering the traced silhouette:
+// Export binary Ogawa Alembic (.abc) filtered to Scalp Only with optional UE5 Z-Up calibration (cm)
+// applied identically to render strands & simulation guides without altering generation:
 const scalpOnly = createGroomExportFilter('scalpOnly');
+const exportTransform = {
+  ...createDefaultGroomExportTransform(), // { scale: 1, offsetXCm: 0, offsetYCm: 0, offsetZCm: 0 }
+  scale: 1.0,
+  offsetZCm: 0,
+};
 const abcBytes: Uint8Array = serializeStrandCloudToAlembicBytes(result.strands, {
   coordinateSpace: 'ue5MetaHumanCentimeters',
   volume: result.volume,
   sourceName: 'HeroCharacter',
   allowedGroups: scalpOnly,
+  exportTransform,
 });
 ```
 

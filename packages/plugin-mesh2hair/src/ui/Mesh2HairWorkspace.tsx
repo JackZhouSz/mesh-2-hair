@@ -34,12 +34,15 @@ import { useI18n } from '../i18n';
 import {
   applyPresetToConfig,
   createDefaultChaosPhysicsConfig,
+  createDefaultGroomExportTransform,
   createDefaultGroomSculptConfig,
   createDefaultPipelineConfig,
   createGroomExportFilter,
+  sanitizeGroomExportTransform,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
   type GroomExportFilter,
+  type GroomExportTransform,
   type GroomSculptConfig,
   type GroomSculptToolId,
   type HairRootPoint,
@@ -242,6 +245,11 @@ export function Mesh2HairWorkspace({
   const [exportFilter, setExportFilter] = useState<GroomExportFilter>(() =>
     createGroomExportFilter('allHair')
   );
+  const [exportTransform, setExportTransform] = useState<GroomExportTransform>(
+    () => createDefaultGroomExportTransform()
+  );
+  const [exportPreviewEnabled, setExportPreviewEnabled] = useState(false);
+  const [exportPreviewShowGuides, setExportPreviewShowGuides] = useState(true);
 
   // Direct imperative DOM refs for zero-latency 120Hz brush cursor & scissors cut-line overlay
   const sculptOverlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -912,6 +920,10 @@ export function Mesh2HairWorkspace({
         );
       }
 
+      if (nextPhysics.enabled) {
+        setExportPreviewEnabled(false);
+      }
+
       physicsEnabledRef.current = nextPhysics.enabled;
       setPhysics(nextPhysics);
       pluginRef.current?.updatePhysicsConfig(nextPhysics);
@@ -933,6 +945,7 @@ export function Mesh2HairWorkspace({
         if (prevStep === nextStep) return prevStep;
 
         if (prevStep === 'simulation' && nextStep !== 'simulation') {
+          setExportPreviewEnabled(false);
           setPhysics((p) => {
             const nextP = { ...p, enabled: false };
             physicsEnabledRef.current = false;
@@ -1330,12 +1343,78 @@ export function Mesh2HairWorkspace({
     return '';
   }, [exportFilter.preset]);
 
+  const handleToggleExportPreview = useCallback(
+    (nextEnabled: boolean) => {
+      setExportPreviewEnabled(nextEnabled);
+      if (nextEnabled) {
+        setPhysics((p) => {
+          if (!p.enabled) return p;
+          const nextP = { ...p, enabled: false };
+          physicsEnabledRef.current = false;
+          pluginRef.current?.updatePhysicsConfig(nextP);
+          return nextP;
+        });
+        setViewport((v) => {
+          const nextV: HairViewportSettings = {
+            ...v,
+            displayMode:
+              v.displayMode === 'original' ? 'converted' : v.displayMode,
+            baseMeshVisibility:
+              v.baseMeshVisibility === 'hidden'
+                ? 'faceOnly'
+                : v.baseMeshVisibility,
+          };
+          syncViewportAndEnvironment(nextV);
+          return nextV;
+        });
+      }
+    },
+    [syncViewportAndEnvironment]
+  );
+
+  const handleChangeExportTransform = useCallback(
+    (rawNext: GroomExportTransform) => {
+      const sanitized = sanitizeGroomExportTransform(rawNext);
+      setExportTransform(sanitized);
+      if (!exportPreviewEnabled && wizardStep === 'simulation' && stats) {
+        handleToggleExportPreview(true);
+      }
+    },
+    [exportPreviewEnabled, handleToggleExportPreview, stats, wizardStep]
+  );
+
+  useEffect(() => {
+    pluginRef.current?.setExportPreview({
+      enabled:
+        wizardStep === 'simulation' && exportPreviewEnabled && Boolean(stats),
+      showGuides: exportPreviewShowGuides,
+      transform: exportTransform,
+      filter: exportFilter,
+    });
+  }, [
+    wizardStep,
+    exportPreviewEnabled,
+    exportPreviewShowGuides,
+    exportTransform,
+    exportFilter,
+    stats,
+  ]);
+
+  const exportBoundsCm = useMemo(
+    () =>
+      stats
+        ? pluginRef.current?.getExportBoundsCm(exportFilter, exportTransform) ??
+          null
+        : null,
+    [stats, exportFilter, exportTransform]
+  );
+
   const handleExportGLB = useCallback(async () => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     setExportingGlb(true);
     try {
-      const blob = await hairApi.exportHairGLB(exportFilter);
+      const blob = await hairApi.exportHairGLB(exportFilter, exportTransform);
       const groupTag = getExportGroupSuffix();
       const glbSuffix =
         exportFilter.preset === 'scalpOnly'
@@ -1349,13 +1428,23 @@ export function Mesh2HairWorkspace({
     } finally {
       setExportingGlb(false);
     }
-  }, [exportFilter, getCleanBaseName, getExportGroupSuffix, t.app.errorExportGlb]);
+  }, [
+    exportFilter,
+    exportTransform,
+    getCleanBaseName,
+    getExportGroupSuffix,
+    t.app.errorExportGlb,
+  ]);
 
   const handleExportCurvesJSON = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const doc = hairApi.exportCurvesJSON(exportSpace, exportFilter);
+      const doc = hairApi.exportCurvesJSON(
+        exportSpace,
+        exportFilter,
+        exportTransform
+      );
       const blob = new Blob([JSON.stringify(doc, null, 2)], {
         type: 'application/json',
       });
@@ -1371,6 +1460,7 @@ export function Mesh2HairWorkspace({
   }, [
     exportFilter,
     exportSpace,
+    exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
     t.app.errorExportCurvesJson,
@@ -1380,7 +1470,11 @@ export function Mesh2HairWorkspace({
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const objText = hairApi.exportBlenderCurvesOBJ(exportSpace, exportFilter);
+      const objText = hairApi.exportBlenderCurvesOBJ(
+        exportSpace,
+        exportFilter,
+        exportTransform
+      );
       const blob = new Blob([objText], { type: 'text/plain;charset=utf-8' });
       triggerBlobDownload(
         blob,
@@ -1394,6 +1488,7 @@ export function Mesh2HairWorkspace({
   }, [
     exportFilter,
     exportSpace,
+    exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
     t.app.errorExportBlenderObj,
@@ -1403,7 +1498,11 @@ export function Mesh2HairWorkspace({
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const abcBlob = hairApi.exportGroomAlembic(exportSpace, exportFilter);
+      const abcBlob = hairApi.exportGroomAlembic(
+        exportSpace,
+        exportFilter,
+        exportTransform
+      );
       const groupTag = getExportGroupSuffix();
       const suffix =
         exportSpace === 'ue5MetaHumanCentimeters'
@@ -1420,6 +1519,7 @@ export function Mesh2HairWorkspace({
   }, [
     exportFilter,
     exportSpace,
+    exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
     t.app.errorExportAlembic,
@@ -1436,7 +1536,11 @@ export function Mesh2HairWorkspace({
       const pyTag = groupTag.replace(/-/g, '_');
       const pyName = `import_${base}${pyTag}_to_metahuman.py`;
 
-      const doc = hairApi.exportCurvesJSON(exportSpace, exportFilter);
+      const doc = hairApi.exportCurvesJSON(
+        exportSpace,
+        exportFilter,
+        exportTransform
+      );
       const jsonBlob = new Blob([JSON.stringify(doc, null, 2)], {
         type: 'application/json',
       });
@@ -1446,7 +1550,8 @@ export function Mesh2HairWorkspace({
         jsonName,
         abcName,
         locale,
-        exportFilter
+        exportFilter,
+        exportTransform
       );
       const pyBlob = new Blob([pyScript], {
         type: 'text/x-python;charset=utf-8',
@@ -1462,6 +1567,7 @@ export function Mesh2HairWorkspace({
   }, [
     exportFilter,
     exportSpace,
+    exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
     locale,
@@ -2380,6 +2486,13 @@ export function Mesh2HairWorkspace({
       onUploadFile={handleUploadFile}
       onChangeExportSpace={setExportSpace}
       onChangeExportFilter={setExportFilter}
+      onChangeExportTransform={handleChangeExportTransform}
+      onToggleExportPreview={handleToggleExportPreview}
+      onToggleExportPreviewGuides={setExportPreviewShowGuides}
+      exportTransform={exportTransform}
+      exportPreviewEnabled={exportPreviewEnabled}
+      exportPreviewShowGuides={exportPreviewShowGuides}
+      exportBoundsCm={exportBoundsCm}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}
       onExportBlenderOBJ={handleExportBlenderOBJ}

@@ -675,6 +675,39 @@ export interface GroomExportFilter {
   includeMannequin: boolean;
 }
 
+/**
+ * Shared Unreal Engine 5 Groom Export Transform applied identically to render strands (`groom_guide = 0`)
+ * and simulation guides (`groom_guide = 1`) across Direct `.ABC`, Blender -> UE5 MetaHuman Bundle (`.JSON` + `.PY`),
+ * `.OBJ`, `.GLB`, and the live 3D Export Preview.
+ *
+ * Canonical UE5 Z-Up Axis Convention (units: centimeters `cm`):
+ * - `scale`: Uniform scale multiplier around the baseline head/neck pivot (`X = 0, Y = 0, Z = 150 cm`). Default `1.0`.
+ * - `offsetXCm`: Translation along UE5 `+X` Forward (`+X` toward nose/face front, `-X` toward back of skull) in `cm`. Default `0`.
+ * - `offsetYCm`: Translation along UE5 `+Y` Right (`+Y` toward character's right ear, `-Y` toward character's left ear) in `cm`. Default `0`.
+ * - `offsetZCm`: Translation along UE5 `+Z` Up (`+Z` upward toward/above crown, `-Z` downward toward neck/floor) in `cm`. Default `0`.
+ */
+export interface GroomExportTransform {
+  scale: number;
+  offsetXCm: number;
+  offsetYCm: number;
+  offsetZCm: number;
+}
+
+/**
+ * Live bounding box of the filtered exported curves (strands + guides) in canonical UE5 Z-Up centimeters (`cm`).
+ */
+export interface GroomExportBoundsCm {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  pivotZCm: number;
+  curveCount: number;
+  guideCount: number;
+}
+
 export interface Mesh2HairBuildOutput {
   surface: AnalyzedSurface;
   volume: SegmentedHairVolume;

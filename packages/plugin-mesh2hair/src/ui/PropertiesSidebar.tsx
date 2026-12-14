@@ -3,8 +3,6 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Check,
-  Copy,
   Crosshair,
   Download,
   FileCode2,
@@ -30,7 +28,9 @@ import {
   type ChaosPhysicsConfig,
   type CharacterHeadArchetype,
   type GroomCoordinateSpace,
+  type GroomExportBoundsCm,
   type GroomExportFilter,
+  type GroomExportTransform,
   type HairGenerationMethod,
   type HairGeometryType,
   type HairStylePresetId,
@@ -56,6 +56,10 @@ interface PropertiesSidebarProps {
   selectedRootIndex: number;
   exportSpace: GroomCoordinateSpace;
   exportFilter: GroomExportFilter;
+  exportTransform: GroomExportTransform;
+  exportPreviewEnabled: boolean;
+  exportPreviewShowGuides: boolean;
+  exportBoundsCm: GroomExportBoundsCm | null;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
   stats: HairStats | null;
@@ -85,6 +89,9 @@ interface PropertiesSidebarProps {
   onUploadFile: (file: File) => void;
   onChangeExportSpace: (space: GroomCoordinateSpace) => void;
   onChangeExportFilter: (filter: GroomExportFilter) => void;
+  onChangeExportTransform: (next: GroomExportTransform) => void;
+  onToggleExportPreview: (enabled: boolean) => void;
+  onToggleExportPreviewGuides: (showGuides: boolean) => void;
   onExportAlembic: () => void;
   onExportMetaHumanBundle: () => void;
   onExportBlenderOBJ: () => void;
@@ -239,7 +246,6 @@ export function PropertiesSidebar({
   onExportGLB,
 }: PropertiesSidebarProps) {
   const { t, formatNumber } = useI18n();
-  const [copiedConfig, setCopiedConfig] = useState(false);
   const [shapeDomainPanel, setShapeDomainPanel] = useState<
     'headHair' | 'facialHair'
   >('headHair');
@@ -356,16 +362,6 @@ export function PropertiesSidebar({
       ...nextFlags,
       preset: deriveGroomExportPreset(nextFlags),
     });
-  };
-
-  const handleCopyConfig = async () => {
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
-      setCopiedConfig(true);
-      window.setTimeout(() => setCopiedConfig(false), 1600);
-    } catch {
-      // Ignore clipboard restriction silently
-    }
   };
 
   const semanticRows: {
@@ -2718,52 +2714,15 @@ export function PropertiesSidebar({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!canExportCurves}
-                  onClick={onExportCurvesJSON}
-                  className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] disabled:opacity-40 text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <FileJson className="w-3.5 h-3.5" />
-                  {t.sidebar.step4.exportJsonBtn}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleCopyConfig}
-                  className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  {copiedConfig ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#f58220]" />
-                      {t.sidebar.step4.copiedBtn}
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      {t.sidebar.step4.sdkConfigBtn}
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <p className="text-[11px] text-[#8e96a4] leading-relaxed">
-                {t.sidebar.step4.scriptNotePart1}{' '}
-                <span className="text-[#d2d7e0] font-mono">
-                  import_&lt;model&gt;_to_metahuman.py
-                </span>{' '}
-                {t.sidebar.step4.scriptNotePart2}
-                <span className="font-mono">bpy.data.hair_curves</span>
-                {t.sidebar.step4.scriptNotePart3}{' '}
-                <span className="font-mono">groom_group_id</span> (0–4),{' '}
-                <span className="font-mono">groom_guide</span>,{' '}
-                <span className="font-mono">groom_width</span>,{' '}
-                <span className="font-mono">groom_root_uv</span>{' '}
-                {t.sidebar.step4.scriptNotePart4}{' '}
-                <span className="font-mono">.abc</span>{' '}
-                {t.sidebar.step4.scriptNotePart5}
-              </p>
+              <button
+                type="button"
+                disabled={!canExportCurves}
+                onClick={onExportCurvesJSON}
+                className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] disabled:opacity-40 text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                {t.sidebar.step4.exportJsonBtn}
+              </button>
             </section>
           </>
         )}

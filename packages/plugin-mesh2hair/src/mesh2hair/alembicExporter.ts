@@ -1,11 +1,16 @@
 import {
+  DEFAULT_GROOM_NECK_ELEVATION_CM,
   createCoordinateTransformer,
+  isIdentityGroomExportTransform,
   resolveExportAllowedGroupIds,
+  sanitizeGroomExportTransform,
 } from './serializers';
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
 import type {
   GroomCoordinateSpace,
+  GroomExportBoundsCm,
   GroomExportFilter,
+  GroomExportTransform,
   SegmentedHairVolume,
   TracedStrandCloud,
 } from './types';
@@ -350,7 +355,8 @@ function buildCurveSetPayload(
   coordinateSpace: GroomCoordinateSpace,
   volume: SegmentedHairVolume | null | undefined,
   baseStrandWidth: number,
-  tipTaperPower: number
+  tipTaperPower: number,
+  exportTransform?: Partial<GroomExportTransform> | null
 ): AlembicCurveSetPayload {
   const nCurves = strandIndices.length;
   const P = cloud.pointsPerStrand;
@@ -366,7 +372,11 @@ function buildCurveSetPayload(
   const width = new Float32Array(nVerts);
   const rgb = new Float32Array(nVerts * 3);
 
-  const xf = createCoordinateTransformer(coordinateSpace, volume);
+  const xf = createCoordinateTransformer(
+    coordinateSpace,
+    volume,
+    exportTransform
+  );
   const guideFlagVal = isGuideSet ? 1 : 0;
 
   for (let c = 0; c < nCurves; c++) {
@@ -548,7 +558,7 @@ function writeAlembicCurveObject(
  * Selects active render strands and ensures every non-empty `groom_group_id` (`0..4`)
  * has a well-distributed set of simulation guide curves (`groom_guide = 1`) for UE5 Chaos Groom.
  */
-function collectRenderAndGuideStrands(
+export function collectRenderAndGuideStrands(
   cloud: TracedStrandCloud,
   allowedSet: Set<number> | null = null
 ): {
@@ -618,6 +628,79 @@ function collectRenderAndGuideStrands(
   return { renderIndices, guideIndices };
 }
 
+/**
+ * Computes the exact bounding box of the filtered exported curves (both render strands and guides)
+ * in canonical UE5 Z-Up centimeters (`+X` Forward, `+Y` Right, `+Z` Up).
+ */
+export function computeGroomExportBoundsInUE5Cm(
+  cloud: TracedStrandCloud,
+  volume?: SegmentedHairVolume | null,
+  allowedGroups?: GroomExportFilter | readonly number[] | null,
+  exportTransform?: Partial<GroomExportTransform> | null
+): GroomExportBoundsCm | null {
+  const allowedSet = resolveExportAllowedGroupIds(allowedGroups);
+  const { renderIndices, guideIndices } = collectRenderAndGuideStrands(
+    cloud,
+    allowedSet
+  );
+  if (renderIndices.length === 0) {
+    return null;
+  }
+
+  const cleanTransform = sanitizeGroomExportTransform(exportTransform);
+  const xf = createCoordinateTransformer(
+    'ue5MetaHumanCentimeters',
+    volume,
+    cleanTransform
+  );
+  const P = cloud.pointsPerStrand;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (let i = 0; i < renderIndices.length; i++) {
+    const s = renderIndices[i];
+    const sBase = s * P * 3;
+    for (let p = 0; p < P; p++) {
+      const idx = sBase + p * 3;
+      const [ux, uy, uz] = xf.transformPointToUE5Cm(
+        cloud.positions[idx],
+        cloud.positions[idx + 1],
+        cloud.positions[idx + 2]
+      );
+      if (ux < minX) minX = ux;
+      if (ux > maxX) maxX = ux;
+      if (uy < minY) minY = uy;
+      if (uy > maxY) maxY = uy;
+      if (uz < minZ) minZ = uz;
+      if (uz > maxZ) maxZ = uz;
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    return null;
+  }
+
+  return {
+    minX: Math.round(minX * 100) / 100,
+    maxX: Math.round(maxX * 100) / 100,
+    minY: Math.round(minY * 100) / 100,
+    maxY: Math.round(maxY * 100) / 100,
+    minZ: Math.round(minZ * 100) / 100,
+    maxZ: Math.round(maxZ * 100) / 100,
+    pivotZCm:
+      Math.round(
+        (DEFAULT_GROOM_NECK_ELEVATION_CM + cleanTransform.offsetZCm) * 100
+      ) / 100,
+    curveCount: renderIndices.length,
+    guideCount: guideIndices.length,
+  };
+}
+
 export interface AlembicExportOptions {
   coordinateSpace?: GroomCoordinateSpace;
   volume?: SegmentedHairVolume | null;
@@ -627,6 +710,8 @@ export interface AlembicExportOptions {
   guidesOnly?: boolean;
   /** Independent export group filter (e.g. 'scalpOnly' -> group 0 only, excluding mustache & beard) */
   allowedGroups?: GroomExportFilter | readonly number[] | null;
+  /** Shared UE5 Z-Up export transform (uniform scale + XYZ offset in cm) applied to both Guides and RenderStrands */
+  exportTransform?: Partial<GroomExportTransform> | null;
 }
 
 /**
@@ -651,6 +736,7 @@ export function serializeStrandCloudToAlembicBytes(
   const guidesOnly = options.guidesOnly ?? false;
   const sourceName = options.sourceName ?? 'Mesh2Hair';
   const allowedSet = resolveExportAllowedGroupIds(options.allowedGroups);
+  const cleanTransform = sanitizeGroomExportTransform(options.exportTransform);
 
   const { renderIndices, guideIndices } = collectRenderAndGuideStrands(
     cloud,
@@ -673,7 +759,8 @@ export function serializeStrandCloudToAlembicBytes(
     coordinateSpace,
     options.volume,
     baseStrandWidth,
-    tipTaperPower
+    tipTaperPower,
+    cleanTransform
   );
   children.push(writeAlembicCurveObject(w, 'Guides', guidesPayload));
 
@@ -686,7 +773,8 @@ export function serializeStrandCloudToAlembicBytes(
       coordinateSpace,
       options.volume,
       baseStrandWidth,
-      tipTaperPower
+      tipTaperPower,
+      cleanTransform
     );
     children.push(writeAlembicCurveObject(w, 'RenderStrands', renderPayload));
   }
@@ -727,9 +815,12 @@ export function serializeStrandCloudToAlembicBytes(
       : coordinateSpace === 'blenderZUpMeters'
         ? 'Blender Groom (m)'
         : 'Normalized Y-Up';
+  const xfDesc = isIdentityGroomExportTransform(cleanTransform)
+    ? ''
+    : ` [UE5 scale=${cleanTransform.scale.toFixed(3)}, offsetCm=(${cleanTransform.offsetXCm.toFixed(2)},${cleanTransform.offsetYCm.toFixed(2)},${cleanTransform.offsetZCm.toFixed(2)})]`;
 
   return w.finishBytes(
     topObj.pointer,
-    `_ai_Application=Mesh2Hair Studio;_ai_Description=${sourceName} ${spaceDesc}`
+    `_ai_Application=Mesh2Hair Studio;_ai_Description=${sourceName} ${spaceDesc}${xfDesc}`
   );
 }

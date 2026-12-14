@@ -1,7 +1,9 @@
 import type {
   ChaosPhysicsConfig,
   GroomCoordinateSpace,
+  GroomExportBoundsCm,
   GroomExportFilter,
+  GroomExportTransform,
   GroomGroupStrandCounts,
   GroomSculptConfig,
   GroomSculptToolId,
@@ -79,6 +81,13 @@ export interface HairViewportSettings {
   sunElevation: number;
 }
 
+export interface ExportPreviewConfig {
+  enabled: boolean;
+  showGuides: boolean;
+  transform: GroomExportTransform;
+  filter: GroomExportFilter;
+}
+
 export interface HairStats {
   modelName: string;
   hasHairGenerated: boolean;
@@ -152,25 +161,35 @@ export interface Mesh2HairPluginController {
   updatePhysicsConfig(nextPhysics: ChaosPhysicsConfig): void;
   triggerPhysicsImpulse(): void;
   resetPhysicsState(): void;
+  setExportPreview(config: ExportPreviewConfig): void;
+  getExportBoundsCm(
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): GroomExportBoundsCm | null;
   exportHairGLB(
-    filterOrIncludeMannequin?: boolean | GroomExportFilter
+    filterOrIncludeMannequin?: boolean | GroomExportFilter,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): Promise<Blob>;
   exportCurvesJSON(
     coordinateSpace?: GroomCoordinateSpace,
-    exportFilter?: GroomExportFilter | readonly number[] | null
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): SerializedHairCurveDocument;
   exportBlenderCurvesOBJ(
     coordinateSpace?: GroomCoordinateSpace,
-    exportFilter?: GroomExportFilter | readonly number[] | null
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): string;
   exportBlenderMetaHumanScript(
     jsonFilename: string,
     abcFilename: string,
     locale?: 'en' | 'ru',
-    exportFilter?: GroomExportFilter | readonly number[] | null
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): string;
   exportGroomAlembic(
     coordinateSpace?: GroomCoordinateSpace,
-    exportFilter?: GroomExportFilter | readonly number[] | null
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): Blob;
 }

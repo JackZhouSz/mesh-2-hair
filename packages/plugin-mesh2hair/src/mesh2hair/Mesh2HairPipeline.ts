@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { createDefaultPipelineConfig } from './presets';
-import { serializeStrandCloudToAlembicBlob } from './alembicExporter';
+import {
+  collectRenderAndGuideStrands,
+  computeGroomExportBoundsInUE5Cm,
+  serializeStrandCloudToAlembicBlob,
+} from './alembicExporter';
 import {
   type SerializedHairCurveDocument,
   buildBlenderMetaHumanPythonScript,
@@ -24,7 +28,9 @@ import type {
   AnalyzedSurface,
   GeometryBuildConfig,
   GroomCoordinateSpace,
+  GroomExportBoundsCm,
   GroomExportFilter,
+  GroomExportTransform,
   Mesh2HairBuildOutput,
   Mesh2HairPipelineConfig,
   SegmentationConfig,
@@ -191,6 +197,80 @@ export class Mesh2HairPipeline {
       skipInactive: true,
       allowedGroupIds: resolveExportAllowedGroupIds(allowedGroups),
     });
+  }
+
+  /**
+   * Builds a `THREE.LineSegments` geometry for the exported simulation guide curves (`groom_guide = 1`)
+   * matching the active `allowedGroups` filter so render strands and guides can be previewed together
+   * under the shared UE5 Export Transform.
+   */
+  public buildExportGuideLinesGeometry(
+    allowedGroups?: GroomExportFilter | readonly number[] | null
+  ): THREE.BufferGeometry {
+    const geo = new THREE.BufferGeometry();
+    if (!this.strands) return geo;
+    const allowedSet = resolveExportAllowedGroupIds(allowedGroups);
+    const { guideIndices } = collectRenderAndGuideStrands(
+      this.strands,
+      allowedSet
+    );
+    const P = this.strands.pointsPerStrand;
+    if (guideIndices.length === 0 || P < 2) return geo;
+
+    const segsPerGuide = P - 1;
+    const totalVerts = guideIndices.length * segsPerGuide * 2;
+    const positions = new Float32Array(totalVerts * 3);
+    const colors = new Float32Array(totalVerts * 3);
+    const srcPos = this.strands.positions;
+
+    let dst = 0;
+    for (let g = 0; g < guideIndices.length; g++) {
+      const s = guideIndices[g];
+      const sBase = s * P * 3;
+      for (let p = 0; p < segsPerGuide; p++) {
+        const t0 = p / segsPerGuide;
+        const t1 = (p + 1) / segsPerGuide;
+        const i0 = sBase + p * 3;
+        const i1 = sBase + (p + 1) * 3;
+
+        positions[dst] = srcPos[i0];
+        positions[dst + 1] = srcPos[i0 + 1];
+        positions[dst + 2] = srcPos[i0 + 2];
+        // Root-to-tip gradient: bright cyan-teal at root -> warm amber-gold at tip
+        colors[dst] = 0.16 + t0 * 0.82;
+        colors[dst + 1] = 0.86 - t0 * 0.18;
+        colors[dst + 2] = 0.96 - t0 * 0.74;
+        dst += 3;
+
+        positions[dst] = srcPos[i1];
+        positions[dst + 1] = srcPos[i1 + 1];
+        positions[dst + 2] = srcPos[i1 + 2];
+        colors[dst] = 0.16 + t1 * 0.82;
+        colors[dst + 1] = 0.86 - t1 * 0.18;
+        colors[dst + 2] = 0.96 - t1 * 0.74;
+        dst += 3;
+      }
+    }
+
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    return geo;
+  }
+
+  /**
+   * Computes live UE5 Z-Up (`cm`) bounding box of the filtered exported strands & guides.
+   */
+  public computeUE5ExportBoundsCm(
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): GroomExportBoundsCm | null {
+    if (!this.strands) return null;
+    return computeGroomExportBoundsInUE5Cm(
+      this.strands,
+      this.volume,
+      allowedGroups,
+      exportTransform
+    );
   }
 
   /**
@@ -451,13 +531,14 @@ export class Mesh2HairPipeline {
 
   /**
    * Exports the headless 3D strand curve cloud to a portable `mesh2hair.curves.v3` JSON structure,
-   * respecting the independent `allowedGroups` export filter without modifying the scene groom.
+   * respecting both `allowedGroups` and the shared `exportTransform` without modifying the scene groom.
    */
   public exportCurvesJSON(
-    maxStrands = 50000,
+    maxStrands = 100000,
     coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
     baseStrandWidth = 0.008,
-    allowedGroups?: GroomExportFilter | readonly number[] | null
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): SerializedHairCurveDocument {
     if (!this.strands) {
       throw new Error(
@@ -471,7 +552,8 @@ export class Mesh2HairPipeline {
       this.volume,
       coordinateSpace,
       baseStrandWidth,
-      allowedGroups
+      allowedGroups,
+      exportTransform
     );
   }
 
@@ -481,7 +563,8 @@ export class Mesh2HairPipeline {
    */
   public exportBlenderCurvesOBJ(
     coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
-    allowedGroups?: GroomExportFilter | readonly number[] | null
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): string {
     if (!this.strands) {
       throw new Error(
@@ -493,38 +576,44 @@ export class Mesh2HairPipeline {
       this.volume,
       coordinateSpace,
       this.surface?.name ?? 'model',
-      allowedGroups
+      allowedGroups,
+      exportTransform
     );
   }
 
   /**
    * Generates a ready-to-run Blender 3.6 / 4.x+ Python script (`bpy.data.hair_curves`)
-   * that stamps UE5 MetaHuman Groom attributes (`groom_root_uv` as FLOAT2), enforces `allowedGroups`,
-   * documents metadata-only `surface` / `surface_uv_map` assignment, and exports a curves-only `.abc`.
+   * that stamps UE5 MetaHuman Groom attributes (`groom_root_uv` as FLOAT2, `groom_width` in UE5 cm),
+   * enforces `allowedGroups`, documents the baked UE5 Export Transform & metadata-only `surface` reference,
+   * and exports a curves-only `.abc` matching Direct `.ABC`.
    */
   public exportBlenderMetaHumanScript(
     jsonFilename: string,
     abcFilename: string,
     locale: 'en' | 'ru' = 'en',
-    allowedGroups?: GroomExportFilter | readonly number[] | null
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): string {
     return buildBlenderMetaHumanPythonScript(
       jsonFilename,
       abcFilename,
       locale,
-      allowedGroups
+      allowedGroups,
+      exportTransform
     );
   }
 
   /**
    * Exports a binary Ogawa v1 `.abc` Alembic Groom directly in the browser (zero Blender/Python intermediate step)
-   * conforming to Epic Games' Unreal Engine 5 Groom Spec v1.5 and respecting `allowedGroups`.
+   * conforming to Epic Games' Unreal Engine 5 Groom Spec v1.5 and applying the shared `exportTransform`
+   * identically across `/Groom/Guides` and `/Groom/RenderStrands`.
    */
   public exportGroomAlembic(
     coordinateSpace: GroomCoordinateSpace = 'ue5MetaHumanCentimeters',
     baseStrandWidth = 0.0165,
     tipTaperPower = 0.68,
-    allowedGroups?: GroomExportFilter | readonly number[] | null
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
   ): Blob {
     if (!this.strands) {
       throw new Error(
@@ -538,6 +627,7 @@ export class Mesh2HairPipeline {
       baseStrandWidth,
       tipTaperPower,
       allowedGroups,
+      exportTransform,
     });
   }
 
