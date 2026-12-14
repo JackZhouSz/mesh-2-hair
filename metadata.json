@@ -1,0 +1,6 @@
+{
+  "name": "Forma 3D Workspace",
+  "description": "Interactive Three.js 3D workspace with Blender-style viewport navigation, transform gizmos, scene outliner, and object properties inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2422 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  Columns2,
+  Crosshair,
+  Eye,
+  EyeOff,
+  Layers,
+  Paintbrush,
+  Plus,
+  RotateCcw,
+  ScanFace,
+  Scissors,
+  Sprout,
+  Trash2,
+  Wind,
+} from 'lucide-react';
+import {
+  MiniSlider,
+  StudioViewportEngine,
+  StudioWorkspaceShell,
+  areTransformsEqual,
+  createIdentityTransform,
+  useStudioHistory,
+  type CameraBasisState,
+  type CameraPreset,
+  type ManipMode,
+  type StudioHistoryEnvelope,
+  type StudioToolRailItem,
+  type StudioTopBarTabItem,
+} from '@vibegameengine/studio-engine';
+import { createMesh2HairStudioPlugin } from '../Mesh2HairStudioPlugin';
+import { useI18n } from '../i18n';
+import {
+  applyPresetToConfig,
+  createDefaultChaosPhysicsConfig,
+  createDefaultGroomSculptConfig,
+  createDefaultPipelineConfig,
+  type ChaosPhysicsConfig,
+  type GroomCoordinateSpace,
+  type GroomSculptConfig,
+  type GroomSculptToolId,
+  type HairRootPoint,
+  type HairStylePresetId,
+  type Mesh2HairPipelineConfig,
+  type TextureSamplingMode,
+} from '../mesh2hair';
+import type {
+  BaseMeshVisibility,
+  ExampleModelId,
+  HairStats,
+  HairViewportSettings,
+  Mesh2HairPluginController,
+  Mesh2HairPluginHistorySlice,
+  SculptOverlayState,
+  SemanticBrushConfig,
+  ViewDisplayMode,
+  WizardStepId,
+} from '../types';
+import {
+  PipelineSplashModal,
+  type PipelineStageImages,
+} from './PipelineSplashModal';
+import { PropertiesSidebar } from './PropertiesSidebar';
+import { SculptAssetShelf } from './SculptAssetShelf';
+
+const SCULPT_TOOL_CURSOR_COLORS: Record<GroomSculptToolId, string> = {
+  comb: '#f58220',
+  cut: '#fb7185',
+  delete: '#f43f5e',
+  smooth: '#38bdf8',
+  pinch: '#34d399',
+  growShrink: '#a78bfa',
+  puff: '#fb923c',
+};
+
+const INITIAL_VIEWPORT: HairViewportSettings = {
+  displayMode: 'original',
+  baseMeshVisibility: 'hidden',
+  splitPosition: 0,
+  showKeyedPreview: true,
+  showSemanticZones: false,
+  showMacroLocks: false,
+  showGrowthZone: false,
+  showFlowGuides: false,
+  showGrid: true,
+  sunAzimuth: 36,
+  sunElevation: 42,
+};
+
+const INITIAL_BRUSH: SemanticBrushConfig = {
+  enabled: false,
+  targetZoneCode: 1,
+  radius: 0.065,
+  mirrorX: true,
+};
+
+const DEFAULT_PIPELINE_IMAGES: PipelineStageImages = {
+  step1ChromaKeyGlb:
+    '/src/assets/images/pipeline_step1_chromakey_glb_1797258585544.jpg',
+  step2SemanticZones:
+    '/src/assets/images/pipeline_step2_semantic_zones_1797258587864.jpg',
+  step3StrandsGroom:
+    '/src/assets/images/pipeline_step3_strands_groom_1797258586833.jpg',
+  step4PhysicsExport:
+    '/src/assets/images/pipeline_step4_physics_export_1797258588464.jpg',
+};
+
+export interface Mesh2HairWorkspaceProps {
+  exampleModels: Record<ExampleModelId, { url: string; name: string }>;
+  initialExampleId?: ExampleModelId;
+  pipelineImages?: Partial<PipelineStageImages>;
+}
+
+function sanitizeConfigForSnapshot(
+  config: Mesh2HairPipelineConfig
+): Mesh2HairPipelineConfig {
+  return {
+    segmentation: {
+      ...config.segmentation,
+      manualTriangleOverrides: null,
+    },
+    trace: { ...config.trace },
+    geometry: { ...config.geometry },
+    shader: { ...config.shader },
+  };
+}
+
+function clonePluginHistorySlice(
+  s: Mesh2HairPluginHistorySlice
+): Mesh2HairPluginHistorySlice {
+  return {
+    config: sanitizeConfigForSnapshot(s.config),
+    activePreset: s.activePreset,
+    physics: { ...s.physics },
+    manualOverrides: s.manualOverrides,
+    sculptSnapshot: s.sculptSnapshot,
+  };
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function inferConfigCoalesceKey(
+  prev: Mesh2HairPipelineConfig,
+  next: Mesh2HairPipelineConfig
+): string | undefined {
+  const changed: string[] = [];
+  const checkSection = <T extends object>(
+    name: string,
+    a: T,
+    b: T
+  ): boolean => {
+    const keys = Object.keys(b) as (keyof T)[];
+    for (const k of keys) {
+      if (k === 'manualTriangleOverrides' || k === 'manualOverrideVersion') {
+        continue;
+      }
+      if (a[k] !== b[k]) {
+        if (typeof b[k] !== 'number') {
+          return false;
+        }
+        changed.push(`${name}.${String(k)}`);
+      }
+    }
+    return true;
+  };
+
+  if (
+    !checkSection('seg', prev.segmentation, next.segmentation) ||
+    !checkSection('trace', prev.trace, next.trace) ||
+    !checkSection('geom', prev.geometry, next.geometry) ||
+    !checkSection('shader', prev.shader, next.shader)
+  ) {
+    return undefined;
+  }
+
+  return changed.length === 1 ? `cfg:${changed[0]}` : undefined;
+}
+
+function inferPhysicsCoalesceKey(
+  prev: ChaosPhysicsConfig,
+  next: ChaosPhysicsConfig
+): string | undefined {
+  const changed: string[] = [];
+  for (const k of Object.keys(next) as (keyof ChaosPhysicsConfig)[]) {
+    if (k === 'enabled') continue;
+    if (prev[k] !== next[k]) {
+      if (typeof next[k] !== 'number') return undefined;
+      changed.push(String(k));
+    }
+  }
+  return changed.length === 1 ? `phys:${changed[0]}` : undefined;
+}
+
+/**
+ * Complete Mesh2Hair Grooming, Sculpting & WebGPU Chaos/Niagara Physics Workspace
+ * powered by `@vibegameengine/studio-engine` (`StudioViewportEngine` + `StudioWorkspaceShell`)
+ * and `@vibegameengine/plugin-mesh2hair` (`createMesh2HairStudioPlugin`).
+ */
+export function Mesh2HairWorkspace({
+  exampleModels,
+  initialExampleId = 'femaleLong',
+  pipelineImages,
+}: Mesh2HairWorkspaceProps) {
+  const { locale, enabledLocales, setLocale, t, formatCameraViewLabel } = useI18n();
+  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<StudioViewportEngine | null>(null);
+  const pluginRef = useRef<Mesh2HairPluginController | null>(null);
+  const cpuRebuildTimerRef = useRef<number | null>(null);
+  const preSimBaseVisibilityRef = useRef<BaseMeshVisibility>('hidden');
+  const hasInitiatedModelLoadRef = useRef(false);
+
+  const [splashOpen, setSplashOpen] = useState(true);
+  const [wizardStep, setWizardStep] = useState<WizardStepId>('model');
+  const [config, setConfig] = useState<Mesh2HairPipelineConfig>(() =>
+    createDefaultPipelineConfig()
+  );
+  const [physics, setPhysics] = useState<ChaosPhysicsConfig>(() =>
+    createDefaultChaosPhysicsConfig()
+  );
+  const physicsEnabledRef = useRef(physics.enabled);
+  physicsEnabledRef.current = physics.enabled;
+
+  const [brush, setBrush] = useState<SemanticBrushConfig>(INITIAL_BRUSH);
+  const [sculpt, setSculpt] = useState<GroomSculptConfig>(() =>
+    createDefaultGroomSculptConfig()
+  );
+  const [sculptShelfOpen, setSculptShelfOpen] = useState(true);
+  const [exportSpace, setExportSpace] =
+    useState<GroomCoordinateSpace>('blenderZUpMeters');
+
+  // Direct imperative DOM refs for zero-latency 120Hz brush cursor & scissors cut-line overlay
+  const sculptOverlaySvgRef = useRef<SVGSVGElement | null>(null);
+  const sculptCircleRef = useRef<SVGCircleElement | null>(null);
+  const sculptCenterDotRef = useRef<SVGCircleElement | null>(null);
+  const sculptCutLineRef = useRef<SVGLineElement | null>(null);
+  const sculptCutStartDotRef = useRef<SVGCircleElement | null>(null);
+  const sculptCutEndDotRef = useRef<SVGCircleElement | null>(null);
+
+  const [activePreset, setActivePreset] =
+    useState<HairStylePresetId>('sculpted');
+  const [activeExample, setActiveExample] = useState<ExampleModelId | null>(
+    null
+  );
+  const [viewport, setViewport] =
+    useState<HairViewportSettings>(INITIAL_VIEWPORT);
+  const [manipMode, setManipMode] = useState<ManipMode>('orbit');
+  const [rootEditMode, setRootEditMode] = useState(false);
+  const [selectedRootIndex, setSelectedRootIndex] = useState(0);
+  const commitRootPointsRef = useRef<(points: HairRootPoint[] | null) => void>(
+    () => {}
+  );
+  const [renderMenuOpen, setRenderMenuOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const [stats, setStats] = useState<HairStats | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [exportingGlb, setExportingGlb] = useState(false);
+
+  const [cameraBasis, setCameraBasis] = useState<CameraBasisState>({
+    matrixElements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    projection: 'perspective',
+    viewKey: 'perspective',
+  });
+
+  const initialHistorySlice = useMemo<Mesh2HairPluginHistorySlice>(
+    () => ({
+      config: createDefaultPipelineConfig(),
+      activePreset: 'sculpted',
+      physics: createDefaultChaosPhysicsConfig(),
+      manualOverrides: null,
+      sculptSnapshot: null,
+    }),
+    []
+  );
+
+  const history = useStudioHistory<Mesh2HairPluginHistorySlice>(
+    initialHistorySlice,
+    clonePluginHistorySlice
+  );
+
+  const updateSculptOverlayDom = useCallback((ov: SculptOverlayState) => {
+    const svg = sculptOverlaySvgRef.current;
+    const circle = sculptCircleRef.current;
+    const dot = sculptCenterDotRef.current;
+    const cutLine = sculptCutLineRef.current;
+    const cutStart = sculptCutStartDotRef.current;
+    const cutEnd = sculptCutEndDotRef.current;
+    if (!svg || !circle || !dot || !cutLine || !cutStart || !cutEnd) return;
+
+    if (!ov.visible) {
+      svg.classList.add('hidden');
+      return;
+    }
+
+    svg.classList.remove('hidden');
+    const color = SCULPT_TOOL_CURSOR_COLORS[ov.tool] ?? '#f58220';
+
+    if (ov.tool === 'cut') {
+      circle.classList.add('hidden');
+      dot.classList.add('hidden');
+      if (ov.isCutting) {
+        cutLine.classList.remove('hidden');
+        cutStart.classList.remove('hidden');
+        cutEnd.classList.remove('hidden');
+        cutLine.setAttribute('x1', String(ov.cutStartX));
+        cutLine.setAttribute('y1', String(ov.cutStartY));
+        cutLine.setAttribute('x2', String(ov.cutEndX));
+        cutLine.setAttribute('y2', String(ov.cutEndY));
+        cutLine.setAttribute('stroke', color);
+        cutStart.setAttribute('cx', String(ov.cutStartX));
+        cutStart.setAttribute('cy', String(ov.cutStartY));
+        cutStart.setAttribute('fill', color);
+        cutEnd.setAttribute('cx', String(ov.cutEndX));
+        cutEnd.setAttribute('cy', String(ov.cutEndY));
+        cutEnd.setAttribute('fill', color);
+      } else {
+        cutLine.classList.add('hidden');
+        cutStart.classList.add('hidden');
+        cutEnd.classList.add('hidden');
+      }
+    } else {
+      cutLine.classList.add('hidden');
+      cutStart.classList.add('hidden');
+      cutEnd.classList.add('hidden');
+      circle.classList.remove('hidden');
+      dot.classList.remove('hidden');
+      circle.setAttribute('cx', String(ov.x));
+      circle.setAttribute('cy', String(ov.y));
+      circle.setAttribute('r', String(ov.radiusPx));
+      circle.setAttribute('stroke', color);
+      circle.setAttribute('stroke-dasharray', ov.invert ? '6 4' : 'none');
+      dot.setAttribute('cx', String(ov.x));
+      dot.setAttribute('cy', String(ov.y));
+      dot.setAttribute('fill', color);
+    }
+  }, []);
+
+  useEffect(() => {
+    const container = canvasContainerRef.current;
+    if (!container) return;
+
+    const initialCfg = createDefaultPipelineConfig();
+    const engine = new StudioViewportEngine(
+      container,
+      {
+        showGrid: INITIAL_VIEWPORT.showGrid,
+        sunAzimuth: INITIAL_VIEWPORT.sunAzimuth,
+        sunElevation: INITIAL_VIEWPORT.sunElevation,
+        splitEnabled: false,
+        splitPosition: INITIAL_VIEWPORT.splitPosition,
+      },
+      {
+        onCameraBasisChange: (basis) => setCameraBasis(basis),
+        onLoadingChange: (isLoading, err) => {
+          setLoading(isLoading);
+          if (err !== undefined) setErrorMsg(err);
+        },
+        onTransformCommit: (modelTransform) => {
+          history.commit((prev) => ({
+            ...prev,
+            modelTransform,
+          }));
+        },
+        onModelIngested: () => {
+          const cur = history.getPresent();
+          history.reset({
+            modelTransform: createIdentityTransform(),
+            pluginState: {
+              ...cur.pluginState,
+              manualOverrides: null,
+              sculptSnapshot: null,
+            },
+          });
+        },
+      }
+    );
+
+    const hairPlugin = createMesh2HairStudioPlugin({
+      initialConfig: initialCfg,
+      initialViewport: INITIAL_VIEWPORT,
+      callbacks: {
+        onStatsChange: (nextStats) => setStats(nextStats),
+        onBrushCommit: (overrides) => {
+          history.commit((prev) => ({
+            ...prev,
+            pluginState: {
+              ...prev.pluginState,
+              manualOverrides: overrides,
+              sculptSnapshot: null,
+            },
+          }));
+        },
+        onSculptCommit: (sculptSnapshot) => {
+          history.commit((prev) => ({
+            ...prev,
+            pluginState: {
+              ...prev.pluginState,
+              sculptSnapshot,
+            },
+          }));
+        },
+        onSculptOverlayChange: updateSculptOverlayDom,
+        onRootPointsCommit: (points) => {
+          commitRootPointsRef.current(points);
+        },
+        onRootEditSelectionChange: (idx) => {
+          setSelectedRootIndex(idx);
+        },
+      },
+    });
+
+    const hairApi = engine.registerPlugin(hairPlugin);
+    engineRef.current = engine;
+    pluginRef.current = hairApi;
+
+    return () => {
+      if (cpuRebuildTimerRef.current !== null) {
+        window.clearTimeout(cpuRebuildTimerRef.current);
+      }
+      engine.dispose();
+      engineRef.current = null;
+      pluginRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const syncViewportAndEnvironment = useCallback(
+    (next: HairViewportSettings) => {
+      engineRef.current?.applyEnvironmentSettings({
+        showGrid: next.showGrid,
+        sunAzimuth: next.sunAzimuth,
+        sunElevation: next.sunElevation,
+        splitEnabled: next.displayMode === 'split',
+        splitPosition: next.splitPosition,
+      });
+      pluginRef.current?.applyViewportSettings(next);
+    },
+    []
+  );
+
+  const applyPipelineConfig = useCallback(
+    (
+      nextConfig: Mesh2HairPipelineConfig,
+      prevConfig: Mesh2HairPipelineConfig
+    ) => {
+      const hairApi = pluginRef.current;
+      if (!hairApi) return;
+
+      const traceOrSegChanged =
+        nextConfig.segmentation !== prevConfig.segmentation ||
+        nextConfig.trace !== prevConfig.trace;
+      const geometryChanged = nextConfig.geometry !== prevConfig.geometry;
+
+      hairApi.updateShaderOnly(nextConfig.shader);
+
+      if (!traceOrSegChanged && !geometryChanged) {
+        return;
+      }
+
+      if (cpuRebuildTimerRef.current !== null) {
+        window.clearTimeout(cpuRebuildTimerRef.current);
+        cpuRebuildTimerRef.current = null;
+      }
+
+      const delayMs = traceOrSegChanged ? 120 : 80;
+      cpuRebuildTimerRef.current = window.setTimeout(() => {
+        cpuRebuildTimerRef.current = null;
+        pluginRef.current?.updatePipelineConfig(nextConfig);
+      }, delayMs);
+    },
+    []
+  );
+
+  const applyRestoredSnapshot = useCallback(
+    (
+      prev: StudioHistoryEnvelope<Mesh2HairPluginHistorySlice>,
+      next: StudioHistoryEnvelope<Mesh2HairPluginHistorySlice>
+    ) => {
+      const engine = engineRef.current;
+      const hairApi = pluginRef.current;
+      if (cpuRebuildTimerRef.current !== null) {
+        window.clearTimeout(cpuRebuildTimerRef.current);
+        cpuRebuildTimerRef.current = null;
+      }
+
+      const prevP = prev.pluginState;
+      const nextP = next.pluginState;
+
+      setConfig(nextP.config);
+      setActivePreset(nextP.activePreset);
+
+      setPhysics((cur) => {
+        const nextPhys: ChaosPhysicsConfig = {
+          ...nextP.physics,
+          enabled: cur.enabled,
+        };
+        hairApi?.updatePhysicsConfig(nextPhys);
+        return nextPhys;
+      });
+
+      if (
+        engine &&
+        !areTransformsEqual(prev.modelTransform, next.modelTransform)
+      ) {
+        engine.applyModelTransform(next.modelTransform);
+      }
+
+      if (hairApi) {
+        const overridesChanged = prevP.manualOverrides !== nextP.manualOverrides;
+        const configChanged = prevP.config !== nextP.config;
+        const sculptChanged = prevP.sculptSnapshot !== nextP.sculptSnapshot;
+
+        if (overridesChanged) {
+          if (configChanged) {
+            hairApi.updatePipelineConfig(nextP.config);
+          }
+          hairApi.applyManualOverridesSnapshot(nextP.manualOverrides);
+        } else if (configChanged) {
+          hairApi.updatePipelineConfig(nextP.config);
+        }
+
+        if (
+          sculptChanged ||
+          (nextP.sculptSnapshot !== null && (configChanged || overridesChanged))
+        ) {
+          hairApi.applyStrandSculptSnapshot(nextP.sculptSnapshot);
+        }
+      }
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    const transition = history.undo();
+    if (!transition) return;
+    applyRestoredSnapshot(transition.prev, transition.next);
+  }, [applyRestoredSnapshot, history]);
+
+  const handleRedo = useCallback(() => {
+    const transition = history.redo();
+    if (!transition) return;
+    applyRestoredSnapshot(transition.prev, transition.next);
+  }, [applyRestoredSnapshot, history]);
+
+  const handleUpdateConfig = useCallback(
+    (nextConfig: Mesh2HairPipelineConfig) => {
+      const prevConfig = history.getPresent().pluginState.config;
+      const traceOrSegChanged =
+        nextConfig.segmentation !== prevConfig.segmentation ||
+        nextConfig.trace !== prevConfig.trace;
+      const coalesceKey = inferConfigCoalesceKey(prevConfig, nextConfig);
+      history.commit(
+        (prev) => ({
+          ...prev,
+          pluginState: {
+            ...prev.pluginState,
+            config: nextConfig,
+            sculptSnapshot: traceOrSegChanged
+              ? null
+              : prev.pluginState.sculptSnapshot,
+          },
+        }),
+        coalesceKey
+      );
+      setConfig(nextConfig);
+      applyPipelineConfig(nextConfig, prevConfig);
+    },
+    [applyPipelineConfig, history]
+  );
+
+  const handleSelectPreset = useCallback(
+    (presetId: HairStylePresetId) => {
+      const prevConfig = history.getPresent().pluginState.config;
+      const nextConfig = applyPresetToConfig(prevConfig, presetId);
+      history.commit((prev) => ({
+        ...prev,
+        pluginState: {
+          ...prev.pluginState,
+          activePreset: presetId,
+          config: nextConfig,
+          sculptSnapshot: null,
+        },
+      }));
+      setActivePreset(presetId);
+      setConfig(nextConfig);
+      pluginRef.current?.updatePipelineConfig(nextConfig);
+    },
+    [history]
+  );
+
+  const handleUpdateShader = useCallback(
+    (patch: Partial<Mesh2HairPipelineConfig['shader']>) => {
+      const prevConfig = history.getPresent().pluginState.config;
+      const nextShader = { ...prevConfig.shader, ...patch };
+      const nextConfig: Mesh2HairPipelineConfig = {
+        ...prevConfig,
+        shader: nextShader,
+      };
+      const coalesceKey = inferConfigCoalesceKey(prevConfig, nextConfig);
+      history.commit(
+        (prev) => ({
+          ...prev,
+          pluginState: { ...prev.pluginState, config: nextConfig },
+        }),
+        coalesceKey
+      );
+      setConfig(nextConfig);
+      pluginRef.current?.updateShaderOnly(nextShader);
+    },
+    [history]
+  );
+
+  const handleUpdateTextureMode = useCallback(
+    (mode: TextureSamplingMode) => {
+      const prevConfig = history.getPresent().pluginState.config;
+      const nextConfig: Mesh2HairPipelineConfig = {
+        ...prevConfig,
+        trace: { ...prevConfig.trace, textureMode: mode },
+      };
+      history.commit((prev) => ({
+        ...prev,
+        pluginState: { ...prev.pluginState, config: nextConfig },
+      }));
+      setConfig(nextConfig);
+      pluginRef.current?.updatePipelineConfig(nextConfig);
+    },
+    [history]
+  );
+
+  const handleUpdateViewport = useCallback(
+    (patch: Partial<HairViewportSettings>) => {
+      setViewport((prev) => {
+        const next = { ...prev, ...patch };
+        syncViewportAndEnvironment(next);
+        return next;
+      });
+    },
+    [syncViewportAndEnvironment]
+  );
+
+  const handleCommitRootPoints = useCallback(
+    (points: HairRootPoint[] | null) => {
+      const prevConfig = history.getPresent().pluginState.config;
+      const nextConfig: Mesh2HairPipelineConfig = {
+        ...prevConfig,
+        segmentation: {
+          ...prevConfig.segmentation,
+          customRootPoints: points
+            ? points.map((p) => [p[0], p[1], p[2]] as HairRootPoint)
+            : null,
+        },
+      };
+      handleUpdateConfig(nextConfig);
+    },
+    [handleUpdateConfig, history]
+  );
+  commitRootPointsRef.current = handleCommitRootPoints;
+
+  const handleSetRootEditMode = useCallback((enabled: boolean) => {
+    setRootEditMode(enabled);
+    if (enabled) {
+      setPhysics((p) => {
+        if (!p.enabled) return p;
+        const nextP = { ...p, enabled: false };
+        physicsEnabledRef.current = false;
+        pluginRef.current?.updatePhysicsConfig(nextP);
+        return nextP;
+      });
+      setBrush((b) => {
+        if (!b.enabled) return b;
+        const nextB = { ...b, enabled: false };
+        pluginRef.current?.setSemanticBrushConfig(nextB);
+        return nextB;
+      });
+      setSculpt((sc) => {
+        if (!sc.enabled) return sc;
+        const nextSc = { ...sc, enabled: false };
+        pluginRef.current?.setGroomSculptConfig(nextSc);
+        return nextSc;
+      });
+      setManipMode('orbit');
+      engineRef.current?.setManipMode('orbit');
+    }
+    pluginRef.current?.setRootEditMode(enabled);
+  }, []);
+
+  const handleToggleRootEditMode = useCallback(() => {
+    setRootEditMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setPhysics((p) => {
+          if (!p.enabled) return p;
+          const nextP = { ...p, enabled: false };
+          physicsEnabledRef.current = false;
+          pluginRef.current?.updatePhysicsConfig(nextP);
+          return nextP;
+        });
+        setBrush((b) => {
+          if (!b.enabled) return b;
+          const nextB = { ...b, enabled: false };
+          pluginRef.current?.setSemanticBrushConfig(nextB);
+          return nextB;
+        });
+        setSculpt((sc) => {
+          if (!sc.enabled) return sc;
+          const nextSc = { ...sc, enabled: false };
+          pluginRef.current?.setGroomSculptConfig(nextSc);
+          return nextSc;
+        });
+        setManipMode('orbit');
+        engineRef.current?.setManipMode('orbit');
+      }
+      pluginRef.current?.setRootEditMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectRootPoint = useCallback((index: number) => {
+    setSelectedRootIndex(index);
+    pluginRef.current?.selectRootPoint(index);
+  }, []);
+
+  const handleAddRootPoint = useCallback(() => {
+    if (!rootEditMode) {
+      handleSetRootEditMode(true);
+    }
+    pluginRef.current?.addRootPoint();
+  }, [handleSetRootEditMode, rootEditMode]);
+
+  const handleDeleteSelectedRootPoint = useCallback(() => {
+    pluginRef.current?.deleteSelectedRootPoint();
+  }, []);
+
+  const handleResetRootPoints = useCallback(() => {
+    handleCommitRootPoints(null);
+  }, [handleCommitRootPoints]);
+
+  const handleUpdateBrush = useCallback(
+    (patch: Partial<SemanticBrushConfig>) => {
+      setBrush((prev) => {
+        const next = { ...prev, ...patch };
+        if (next.enabled) {
+          setRootEditMode(false);
+          pluginRef.current?.setRootEditMode(false);
+          setManipMode('orbit');
+          engineRef.current?.setManipMode('orbit');
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+          if (!prev.enabled) {
+            setViewport((v) => {
+              const nextV: HairViewportSettings = {
+                ...v,
+                displayMode: 'converted',
+                showSemanticZones: true,
+              };
+              syncViewportAndEnvironment(nextV);
+              return nextV;
+            });
+          }
+        }
+        pluginRef.current?.setSemanticBrushConfig(next);
+        return next;
+      });
+    },
+    [syncViewportAndEnvironment]
+  );
+
+  const handleUpdateSculpt = useCallback(
+    (patch: Partial<GroomSculptConfig>) => {
+      setSculpt((prev) => {
+        const next = { ...prev, ...patch };
+        if (next.enabled) {
+          setRootEditMode(false);
+          pluginRef.current?.setRootEditMode(false);
+          setManipMode('orbit');
+          engineRef.current?.setManipMode('orbit');
+          setBrush((b) => {
+            if (!b.enabled) return b;
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+          setViewport((v) => {
+            if (
+              v.displayMode === 'original' ||
+              v.showSemanticZones ||
+              v.showMacroLocks
+            ) {
+              const nextV: HairViewportSettings = {
+                ...v,
+                displayMode:
+                  v.displayMode === 'original' ? 'converted' : v.displayMode,
+                showSemanticZones: false,
+                showMacroLocks: false,
+              };
+              syncViewportAndEnvironment(nextV);
+              return nextV;
+            }
+            return v;
+          });
+        }
+        pluginRef.current?.setGroomSculptConfig(next);
+        return next;
+      });
+    },
+    [syncViewportAndEnvironment]
+  );
+
+  const handleSelectSculptTool = useCallback(
+    (tool: GroomSculptToolId) => {
+      setSculptShelfOpen(true);
+      handleUpdateSculpt({ enabled: true, tool });
+    },
+    [handleUpdateSculpt]
+  );
+
+  const handleExitSculpt = useCallback(() => {
+    handleUpdateSculpt({ enabled: false });
+  }, [handleUpdateSculpt]);
+
+  const handleToggleSculptShelf = useCallback(() => {
+    setWizardStep((curStep) => {
+      if (curStep !== 'shape') {
+        setRootEditMode(false);
+        pluginRef.current?.setRootEditMode(false);
+        setBrush((b) => {
+          if (!b.enabled) return b;
+          const nextB = { ...b, enabled: false };
+          pluginRef.current?.setSemanticBrushConfig(nextB);
+          return nextB;
+        });
+        setPhysics((p) => {
+          if (!p.enabled) return p;
+          const nextP = { ...p, enabled: false };
+          physicsEnabledRef.current = false;
+          pluginRef.current?.updatePhysicsConfig(nextP);
+          return nextP;
+        });
+        setViewport((v) => {
+          const nextV: HairViewportSettings = {
+            ...v,
+            displayMode: 'converted',
+            showSemanticZones: false,
+            showMacroLocks: false,
+          };
+          syncViewportAndEnvironment(nextV);
+          pluginRef.current?.setWizardStep('shape');
+          return nextV;
+        });
+        setSculptShelfOpen(true);
+        return 'shape';
+      }
+      setSculptShelfOpen((prev) => {
+        const next = !prev;
+        if (!next) {
+          handleUpdateSculpt({ enabled: false });
+        }
+        return next;
+      });
+      return curStep;
+    });
+  }, [handleUpdateSculpt, syncViewportAndEnvironment]);
+
+  const handleUpdatePhysics = useCallback(
+    (patch: Partial<ChaosPhysicsConfig>) => {
+      const prevPhysics = history.getPresent().pluginState.physics;
+      const liveEnabled =
+        patch.enabled !== undefined ? patch.enabled : physicsEnabledRef.current;
+      const nextPhysics: ChaosPhysicsConfig = {
+        ...prevPhysics,
+        ...patch,
+        enabled: liveEnabled,
+      };
+      const patchKeys = Object.keys(patch);
+      const onlyPlaybackToggle =
+        patchKeys.length === 1 && patchKeys[0] === 'enabled';
+
+      if (!onlyPlaybackToggle) {
+        const coalesceKey = inferPhysicsCoalesceKey(prevPhysics, nextPhysics);
+        history.commit(
+          (cur) => ({
+            ...cur,
+            pluginState: {
+              ...cur.pluginState,
+              physics: {
+                ...nextPhysics,
+                enabled: cur.pluginState.physics.enabled,
+              },
+            },
+          }),
+          coalesceKey
+        );
+      }
+
+      physicsEnabledRef.current = nextPhysics.enabled;
+      setPhysics(nextPhysics);
+      pluginRef.current?.updatePhysicsConfig(nextPhysics);
+    },
+    [history]
+  );
+
+  // Coordinated 4-step wizard progression (gated on an ingested 3D model)
+  const handleSelectStep = useCallback(
+    (nextStep: WizardStepId) => {
+      if (
+        nextStep !== 'model' &&
+        !stats &&
+        !hasInitiatedModelLoadRef.current
+      ) {
+        return;
+      }
+      setWizardStep((prevStep) => {
+        if (prevStep === nextStep) return prevStep;
+
+        if (prevStep === 'simulation' && nextStep !== 'simulation') {
+          setPhysics((p) => {
+            const nextP = { ...p, enabled: false };
+            physicsEnabledRef.current = false;
+            pluginRef.current?.updatePhysicsConfig(nextP);
+            return nextP;
+          });
+          setViewport((v) => {
+            const restored: HairViewportSettings = {
+              ...v,
+              baseMeshVisibility: preSimBaseVisibilityRef.current,
+            };
+            syncViewportAndEnvironment(restored);
+            return restored;
+          });
+        }
+
+        if (prevStep === 'semantics' && nextStep !== 'semantics') {
+          setBrush((b) => {
+            if (!b.enabled) return b;
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+        }
+
+        if (prevStep === 'shape' && nextStep !== 'shape') {
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+        }
+
+        if (nextStep === 'model') {
+          setRootEditMode(false);
+          pluginRef.current?.setRootEditMode(false);
+          setBrush((b) => {
+            if (!b.enabled) return b;
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+          setViewport((v) => {
+            const nextV: HairViewportSettings = {
+              ...v,
+              displayMode: 'original',
+              showSemanticZones: false,
+              showMacroLocks: false,
+              showGrowthZone: false,
+              showFlowGuides: false,
+            };
+            syncViewportAndEnvironment(nextV);
+            pluginRef.current?.setWizardStep('model');
+            return nextV;
+          });
+        }
+
+        if (nextStep === 'semantics') {
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+          setViewport((v) => {
+            const nextV: HairViewportSettings = {
+              ...v,
+              displayMode: 'converted',
+              showSemanticZones: true,
+              showMacroLocks: false,
+            };
+            syncViewportAndEnvironment(nextV);
+            pluginRef.current?.setWizardStep('semantics');
+            return nextV;
+          });
+        }
+
+        if (nextStep === 'shape') {
+          setBrush((b) => {
+            if (!b.enabled) return b;
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+          setViewport((v) => {
+            const nextV: HairViewportSettings = {
+              ...v,
+              displayMode: 'converted',
+              showSemanticZones: false,
+              showMacroLocks: false,
+            };
+            syncViewportAndEnvironment(nextV);
+            pluginRef.current?.setWizardStep('shape');
+            return nextV;
+          });
+        }
+
+        if (nextStep === 'simulation') {
+          setRootEditMode(false);
+          pluginRef.current?.setRootEditMode(false);
+          setBrush((b) => {
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+          setViewport((v) => {
+            preSimBaseVisibilityRef.current = v.baseMeshVisibility;
+            const nextV: HairViewportSettings = {
+              ...v,
+              displayMode: 'converted',
+              showSemanticZones: false,
+              showMacroLocks: false,
+              baseMeshVisibility:
+                v.baseMeshVisibility === 'hidden'
+                  ? 'faceOnly'
+                  : v.baseMeshVisibility,
+            };
+            syncViewportAndEnvironment(nextV);
+            pluginRef.current?.setWizardStep('simulation');
+            return nextV;
+          });
+          setPhysics((p) => {
+            const nextP = { ...p, enabled: true };
+            physicsEnabledRef.current = true;
+            pluginRef.current?.updatePhysicsConfig(nextP);
+            return nextP;
+          });
+        }
+
+        return nextStep;
+      });
+    },
+    [stats, syncViewportAndEnvironment]
+  );
+
+  const handleToggleBrushShortcut = useCallback(() => {
+    setBrush((prev) => {
+      const nextEnabled = !prev.enabled;
+      const next = { ...prev, enabled: nextEnabled };
+      if (nextEnabled) {
+        setRootEditMode(false);
+        pluginRef.current?.setRootEditMode(false);
+        setManipMode('orbit');
+        engineRef.current?.setManipMode('orbit');
+        setSculpt((sc) => {
+          if (!sc.enabled) return sc;
+          const nextSc = { ...sc, enabled: false };
+          pluginRef.current?.setGroomSculptConfig(nextSc);
+          return nextSc;
+        });
+        setViewport((v) => {
+          const nextV: HairViewportSettings = {
+            ...v,
+            displayMode: 'converted',
+            showSemanticZones: true,
+          };
+          syncViewportAndEnvironment(nextV);
+          return nextV;
+        });
+      }
+      pluginRef.current?.setSemanticBrushConfig(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleToggleSemanticZones = useCallback(() => {
+    setViewport((prev) => {
+      const nextShow = !prev.showSemanticZones;
+      const next: HairViewportSettings = {
+        ...prev,
+        displayMode:
+          prev.displayMode === 'original' ? 'converted' : prev.displayMode,
+        showSemanticZones: nextShow,
+      };
+      syncViewportAndEnvironment(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleToggleMacroLocks = useCallback(() => {
+    setViewport((prev) => {
+      const nextShow = !prev.showMacroLocks;
+      const next: HairViewportSettings = {
+        ...prev,
+        displayMode:
+          prev.displayMode === 'original' ? 'converted' : prev.displayMode,
+        showSemanticZones: nextShow ? false : prev.showSemanticZones,
+        showMacroLocks: nextShow,
+      };
+      syncViewportAndEnvironment(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleToggleGrowthZone = useCallback(() => {
+    setViewport((prev) => {
+      const nextShow = !prev.showGrowthZone;
+      const next: HairViewportSettings = {
+        ...prev,
+        displayMode:
+          prev.displayMode === 'original' ? 'converted' : prev.displayMode,
+        showGrowthZone: nextShow,
+      };
+      syncViewportAndEnvironment(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleSelectDisplayMode = useCallback(
+    (displayMode: ViewDisplayMode) => {
+      setViewport((prev) => {
+        const next: HairViewportSettings =
+          displayMode === 'converted'
+            ? {
+                ...prev,
+                displayMode: 'converted',
+                showSemanticZones: false,
+                showMacroLocks: false,
+                showGrowthZone: false,
+              }
+            : displayMode === 'split'
+              ? {
+                  ...prev,
+                  displayMode: 'split',
+                  showSemanticZones: false,
+                  showMacroLocks: false,
+                  baseMeshVisibility:
+                    prev.baseMeshVisibility === 'hidden'
+                      ? 'faceOnly'
+                      : prev.baseMeshVisibility,
+                }
+              : {
+                  ...prev,
+                  displayMode,
+                };
+        syncViewportAndEnvironment(next);
+        return next;
+      });
+    },
+    [syncViewportAndEnvironment]
+  );
+
+  const handleToggleBaseReference = useCallback(() => {
+    setViewport((prev) => {
+      const isConvertedOrSplit =
+        prev.displayMode === 'converted' || prev.displayMode === 'split';
+      const isHidden =
+        prev.displayMode === 'hairOnly' ||
+        !isConvertedOrSplit ||
+        prev.baseMeshVisibility === 'hidden';
+      const nextBase: BaseMeshVisibility = isHidden ? 'faceOnly' : 'hidden';
+      const nextDisplayMode: ViewDisplayMode =
+        prev.displayMode === 'split' ? 'split' : 'converted';
+      preSimBaseVisibilityRef.current = nextBase;
+      const next: HairViewportSettings = {
+        ...prev,
+        displayMode: nextDisplayMode,
+        showSemanticZones: false,
+        baseMeshVisibility: nextBase,
+      };
+      syncViewportAndEnvironment(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleToggleSplitCompare = useCallback(() => {
+    setViewport((prev) => {
+      const nextMode = prev.displayMode === 'split' ? 'converted' : 'split';
+      const next: HairViewportSettings =
+        nextMode === 'split'
+          ? {
+              ...prev,
+              displayMode: 'split',
+              showSemanticZones: false,
+              showMacroLocks: false,
+              baseMeshVisibility:
+                prev.baseMeshVisibility === 'hidden'
+                  ? 'faceOnly'
+                  : prev.baseMeshVisibility,
+            }
+          : {
+              ...prev,
+              displayMode: 'converted',
+            };
+      syncViewportAndEnvironment(next);
+      return next;
+    });
+  }, [syncViewportAndEnvironment]);
+
+  const handleSelectManipMode = useCallback((mode: ManipMode) => {
+    setManipMode(mode);
+    setRootEditMode(false);
+    pluginRef.current?.setRootEditMode(false);
+    setBrush((b) => {
+      if (!b.enabled) return b;
+      const nextB = { ...b, enabled: false };
+      pluginRef.current?.setSemanticBrushConfig(nextB);
+      return nextB;
+    });
+    setSculpt((sc) => {
+      if (!sc.enabled) return sc;
+      const nextSc = { ...sc, enabled: false };
+      pluginRef.current?.setGroomSculptConfig(nextSc);
+      return nextSc;
+    });
+    engineRef.current?.setManipMode(mode);
+  }, []);
+
+  const resetSemanticsToAutoForNewMesh = useCallback(() => {
+    setRootEditMode(false);
+    pluginRef.current?.setRootEditMode(false);
+    const present = history.getPresent();
+    const nextCfg: Mesh2HairPipelineConfig = {
+      ...present.pluginState.config,
+      segmentation: {
+        ...present.pluginState.config.segmentation,
+        characterArchetype: 'auto',
+        hairstyleType: 'auto',
+        facialHairMode: 'auto',
+        enableScalpHair: 'auto',
+        enableMustache: 'auto',
+        enableBeard: 'auto',
+        enableStubble: 'auto',
+        enableEyebrows: 'auto',
+        regionMode: undefined,
+        customRootPoints: null,
+      },
+    };
+    history.reset({
+      modelTransform: createIdentityTransform(),
+      pluginState: {
+        ...present.pluginState,
+        config: nextCfg,
+        manualOverrides: null,
+        sculptSnapshot: null,
+      },
+    });
+    setConfig(nextCfg);
+    pluginRef.current?.updatePipelineConfig(nextCfg);
+  }, [history]);
+
+  const handleUploadFile = useCallback(
+    (file: File) => {
+      hasInitiatedModelLoadRef.current = true;
+      setSplashOpen(false);
+      setActiveExample(null);
+      resetSemanticsToAutoForNewMesh();
+      void engineRef.current?.loadModelFromFile(file);
+    },
+    [resetSemanticsToAutoForNewMesh]
+  );
+
+  const handleLoadExample = useCallback(
+    (exampleId: ExampleModelId) => {
+      hasInitiatedModelLoadRef.current = true;
+      setSplashOpen(false);
+      const target = exampleModels[exampleId];
+      setActiveExample(exampleId);
+      resetSemanticsToAutoForNewMesh();
+      void engineRef.current?.loadModelFromUrl(target.url, target.name);
+    },
+    [exampleModels, resetSemanticsToAutoForNewMesh]
+  );
+
+  const handleDismissSplash = useCallback(() => {
+    setSplashOpen(false);
+    if (!hasInitiatedModelLoadRef.current && !stats) {
+      handleLoadExample(initialExampleId);
+    }
+  }, [handleLoadExample, initialExampleId, stats]);
+
+  const getCleanBaseName = useCallback(() => {
+    return (stats?.modelName ?? 'model')
+      .replace(/\.(glb|gltf)$/i, '')
+      .replace(/\s+/g, '_');
+  }, [stats?.modelName]);
+
+  const handleExportGLB = useCallback(async () => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    setExportingGlb(true);
+    try {
+      const blob = await hairApi.exportHairGLB(false);
+      triggerBlobDownload(blob, `${getCleanBaseName()}-hair-only.glb`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : t.app.errorExportGlb);
+    } finally {
+      setExportingGlb(false);
+    }
+  }, [getCleanBaseName, t.app.errorExportGlb]);
+
+  const handleExportCurvesJSON = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    try {
+      const doc = hairApi.exportCurvesJSON(exportSpace);
+      const blob = new Blob([JSON.stringify(doc, null, 2)], {
+        type: 'application/json',
+      });
+      triggerBlobDownload(blob, `${getCleanBaseName()}-groom-curves.json`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : t.app.errorExportCurvesJson
+      );
+    }
+  }, [exportSpace, getCleanBaseName, t.app.errorExportCurvesJson]);
+
+  const handleExportBlenderOBJ = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    try {
+      const objText = hairApi.exportBlenderCurvesOBJ(exportSpace);
+      const blob = new Blob([objText], { type: 'text/plain;charset=utf-8' });
+      triggerBlobDownload(blob, `${getCleanBaseName()}-blender-curves.obj`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : t.app.errorExportBlenderObj
+      );
+    }
+  }, [exportSpace, getCleanBaseName, t.app.errorExportBlenderObj]);
+
+  const handleExportAlembic = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    try {
+      const abcBlob = hairApi.exportGroomAlembic(exportSpace);
+      const suffix =
+        exportSpace === 'ue5MetaHumanCentimeters'
+          ? '-ue5-groom.abc'
+          : exportSpace === 'blenderZUpMeters'
+            ? '-blender-groom.abc'
+            : '-groom.abc';
+      triggerBlobDownload(abcBlob, `${getCleanBaseName()}${suffix}`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : t.app.errorExportAlembic
+      );
+    }
+  }, [exportSpace, getCleanBaseName, t.app.errorExportAlembic]);
+
+  const handleExportMetaHumanBundle = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    try {
+      const base = getCleanBaseName();
+      const jsonName = `${base}-groom-curves.json`;
+      const abcName = `${base}-metahuman-groom.abc`;
+      const pyName = `import_${base}_to_metahuman.py`;
+
+      const doc = hairApi.exportCurvesJSON(exportSpace);
+      const jsonBlob = new Blob([JSON.stringify(doc, null, 2)], {
+        type: 'application/json',
+      });
+      triggerBlobDownload(jsonBlob, jsonName);
+
+      const pyScript = hairApi.exportBlenderMetaHumanScript(
+        jsonName,
+        abcName,
+        locale
+      );
+      const pyBlob = new Blob([pyScript], {
+        type: 'text/x-python;charset=utf-8',
+      });
+      window.setTimeout(() => {
+        triggerBlobDownload(pyBlob, pyName);
+      }, 220);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : t.app.errorExportMetaHuman
+      );
+    }
+  }, [exportSpace, getCleanBaseName, locale, t.app.errorExportMetaHuman]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (splashOpen) return;
+
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.ctrlKey || e.metaKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            handleRedo();
+          } else {
+            handleUndo();
+          }
+          return;
+        }
+        if (lower === 'y' && !e.shiftKey) {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey) return;
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        if (!stats) return;
+        if (wizardStep === 'model') {
+          handleSelectStep('semantics');
+          handleSetRootEditMode(true);
+        } else if (wizardStep !== 'simulation') {
+          handleToggleRootEditMode();
+        }
+        return;
+      }
+
+      if (rootEditMode) {
+        const k = e.key.toLowerCase();
+        if (k === 'x' || k === 'delete' || k === 'backspace') {
+          e.preventDefault();
+          handleDeleteSelectedRootPoint();
+          return;
+        }
+        if (k === 'a') {
+          e.preventDefault();
+          handleAddRootPoint();
+          return;
+        }
+        if (k === 'escape') {
+          e.preventDefault();
+          handleSetRootEditMode(false);
+          return;
+        }
+      }
+
+      switch (e.key.toLowerCase()) {
+        case 'escape':
+          handleSetRootEditMode(false);
+          handleSelectManipMode('orbit');
+          handleUpdateBrush({ enabled: false });
+          handleExitSculpt();
+          break;
+        case 'b':
+          if (!stats) break;
+          if (wizardStep === 'model') {
+            handleSelectStep('semantics');
+            handleUpdateBrush({ enabled: true });
+          } else if (wizardStep !== 'simulation') {
+            handleToggleBrushShortcut();
+          }
+          break;
+        case 'c':
+          if (!stats) break;
+          if (wizardStep === 'shape' || wizardStep === 'simulation') {
+            handleToggleSculptShelf();
+          }
+          break;
+        case '[':
+          if (sculpt.enabled) {
+            handleUpdateSculpt({
+              radiusPx: Math.max(20, sculpt.radiusPx - 8),
+            });
+          }
+          break;
+        case ']':
+          if (sculpt.enabled) {
+            handleUpdateSculpt({
+              radiusPx: Math.min(170, sculpt.radiusPx + 8),
+            });
+          }
+          break;
+        case 'z':
+          if (stats && wizardStep !== 'model') {
+            handleToggleSemanticZones();
+          }
+          break;
+        case 'n':
+          setRenderMenuOpen((v) => !v);
+          break;
+        case 'g':
+          handleSelectManipMode(
+            manipMode === 'translate' ? 'orbit' : 'translate'
+          );
+          break;
+        case 'r':
+          handleSelectManipMode(manipMode === 'rotate' ? 'orbit' : 'rotate');
+          break;
+        case 's':
+          handleSelectManipMode(manipMode === 'scale' ? 'orbit' : 'scale');
+          break;
+        case 'l':
+          if (stats && wizardStep !== 'model') {
+            handleToggleMacroLocks();
+          }
+          break;
+        case 'f':
+        case '.':
+          engineRef.current?.frameModel();
+          break;
+        case '5':
+          engineRef.current?.toggleProjection();
+          break;
+        case '1':
+          engineRef.current?.setCameraPreset('front');
+          break;
+        case '3':
+          engineRef.current?.setCameraPreset('right');
+          break;
+        case '7':
+          engineRef.current?.setCameraPreset('top');
+          break;
+        case '0':
+        case 'home':
+          engineRef.current?.setCameraPreset('home');
+          break;
+        case 'h':
+          setSidebarOpen((v) => !v);
+          break;
+        case 'm':
+          if (stats && (wizardStep === 'shape' || wizardStep === 'simulation')) {
+            handleToggleBaseReference();
+          }
+          break;
+        default:
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleAddRootPoint,
+    handleDeleteSelectedRootPoint,
+    handleExitSculpt,
+    handleRedo,
+    handleSelectManipMode,
+    handleSelectStep,
+    handleSetRootEditMode,
+    handleToggleBaseReference,
+    handleToggleBrushShortcut,
+    handleToggleMacroLocks,
+    handleToggleRootEditMode,
+    handleToggleSculptShelf,
+    handleToggleSemanticZones,
+    handleUndo,
+    handleUpdateBrush,
+    handleUpdateSculpt,
+    manipMode,
+    rootEditMode,
+    sculpt.enabled,
+    sculpt.radiusPx,
+    splashOpen,
+    stats,
+    wizardStep,
+  ]);
+
+  const isModelStep = wizardStep === 'model';
+  const isHairStep = wizardStep === 'shape' || wizardStep === 'simulation';
+  const isPureResult =
+    isHairStep &&
+    (viewport.displayMode === 'converted' ||
+      viewport.displayMode === 'hairOnly') &&
+    !viewport.showSemanticZones &&
+    !viewport.showMacroLocks &&
+    !viewport.showGrowthZone;
+  const isBaseMeshVisible =
+    isHairStep &&
+    (viewport.displayMode === 'converted' ||
+      viewport.displayMode === 'split') &&
+    viewport.baseMeshVisibility !== 'hidden';
+
+  // Plugin TopBar Center Tabs contributed to `@vibegameengine/studio-engine`
+  const topBarTabs = useMemo<StudioTopBarTabItem[]>(() => {
+    const tabs: StudioTopBarTabItem[] = [];
+    if (isHairStep) {
+      tabs.push({
+        id: 'result',
+        label: t.topBar.result,
+        active: isPureResult,
+        activeBorderClassName: 'border-[#f58220]',
+        onClick: () => handleSelectDisplayMode('converted'),
+      });
+    }
+    if (wizardStep === 'semantics') {
+      tabs.push({
+        id: 'semanticMap',
+        label: t.viewportPreview.semanticMap,
+        active:
+          viewport.showSemanticZones &&
+          !viewport.showMacroLocks &&
+          viewport.displayMode !== 'original',
+        activeBorderClassName: 'border-[#60a5fa]',
+        onClick: handleToggleSemanticZones,
+      });
+    }
+    if (!isModelStep) {
+      tabs.push({
+        id: 'macroLocks',
+        label: t.topBar.macroLocks,
+        active: viewport.showMacroLocks && viewport.displayMode !== 'original',
+        activeBorderClassName: 'border-[#d67a94]',
+        onClick: handleToggleMacroLocks,
+      });
+      tabs.push({
+        id: 'growthZone',
+        label: t.topBar.growthZone,
+        active: viewport.showGrowthZone && viewport.displayMode !== 'original',
+        activeBorderClassName: 'border-[#38d39f]',
+        onClick: handleToggleGrowthZone,
+      });
+    }
+    if (isHairStep) {
+      tabs.push({
+        id: 'split',
+        label: t.topBar.splitCompare,
+        active: viewport.displayMode === 'split',
+        activeBorderClassName: 'border-[#f58220]',
+        onClick: () => handleSelectDisplayMode('split'),
+      });
+    }
+    tabs.push({
+      id: 'original',
+      label: t.topBar.original,
+      active:
+        wizardStep === 'model' ||
+        viewport.displayMode === 'original' ||
+        (wizardStep === 'semantics' &&
+          !viewport.showSemanticZones &&
+          !viewport.showMacroLocks),
+      activeBorderClassName: 'border-[#f58220]',
+      onClick: () => handleSelectDisplayMode('original'),
+    });
+    return tabs;
+  }, [
+    handleSelectDisplayMode,
+    handleToggleGrowthZone,
+    handleToggleMacroLocks,
+    handleToggleSemanticZones,
+    isHairStep,
+    isModelStep,
+    isPureResult,
+    t.topBar,
+    t.viewportPreview.semanticMap,
+    viewport.displayMode,
+    viewport.showGrowthZone,
+    viewport.showMacroLocks,
+    viewport.showSemanticZones,
+    wizardStep,
+  ]);
+
+  // Plugin Manipulator & Modal Tools contributed to `@vibegameengine/studio-engine` ToolRail
+  const pluginManipTools = useMemo<StudioToolRailItem[]>(() => {
+    const items: StudioToolRailItem[] = [];
+    if (!isModelStep) {
+      items.push({
+        id: 'rootEdit',
+        title: t.toolRail.rootEditMode,
+        Icon: Crosshair,
+        active: rootEditMode,
+        onClick: handleToggleRootEditMode,
+      });
+      items.push({
+        id: 'semanticBrush',
+        title: `${t.toolRail.brush} (B)`,
+        Icon: Paintbrush,
+        active: brush.enabled,
+        onClick: handleToggleBrushShortcut,
+      });
+    }
+    if (isHairStep) {
+      const shelfHighlighted = wizardStep === 'shape' && sculptShelfOpen;
+      items.push({
+        id: 'sculptShelf',
+        title: t.toolRail.sculptShelf,
+        Icon: Scissors,
+        active: sculpt.enabled || shelfHighlighted,
+        activeClassName: sculpt.enabled
+          ? 'bg-[#f58220] text-[#15171b]'
+          : 'bg-[#2a313d] text-[#f58220]',
+        onClick: handleToggleSculptShelf,
+      });
+    }
+    return items;
+  }, [
+    brush.enabled,
+    handleToggleBrushShortcut,
+    handleToggleRootEditMode,
+    handleToggleSculptShelf,
+    isHairStep,
+    isModelStep,
+    rootEditMode,
+    sculpt.enabled,
+    sculptShelfOpen,
+    t.toolRail,
+    wizardStep,
+  ]);
+
+  // Plugin Diagnostic Overlay Toggles contributed to `@vibegameengine/studio-engine` ToolRail
+  const pluginOverlayTools = useMemo<StudioToolRailItem[]>(() => {
+    const items: StudioToolRailItem[] = [];
+    if (!isModelStep) {
+      items.push({
+        id: 'semanticZones',
+        title: t.toolRail.semanticZones,
+        Icon: ScanFace,
+        active: viewport.showSemanticZones,
+        activeClassName: 'bg-[#2a313d] text-[#60a5fa]',
+        onClick: handleToggleSemanticZones,
+      });
+      items.push({
+        id: 'macroLocks',
+        title: t.toolRail.macroLocks,
+        Icon: Layers,
+        active: viewport.showMacroLocks,
+        activeClassName: 'bg-[#36222c] text-[#f08aa7]',
+        onClick: handleToggleMacroLocks,
+      });
+      items.push({
+        id: 'growthZone',
+        title: t.toolRail.growthZone,
+        Icon: Sprout,
+        active: viewport.showGrowthZone,
+        activeClassName: 'bg-[#1e332c] text-[#38d39f]',
+        onClick: handleToggleGrowthZone,
+      });
+      items.push({
+        id: 'flowGuides',
+        title: t.toolRail.flowGuides,
+        Icon: Wind,
+        active: viewport.showFlowGuides,
+        activeClassName: 'bg-[#2a313d] text-[#f58220]',
+        onClick: () =>
+          handleUpdateViewport({ showFlowGuides: !viewport.showFlowGuides }),
+      });
+    }
+    if (isHairStep) {
+      items.push({
+        id: 'baseRef',
+        title: t.toolRail.baseReference,
+        Icon: isBaseMeshVisible ? Eye : EyeOff,
+        active: isBaseMeshVisible,
+        activeClassName: 'bg-[#2a313d] text-[#f58220]',
+        onClick: handleToggleBaseReference,
+      });
+      items.push({
+        id: 'splitCompare',
+        title: t.toolRail.splitCompare,
+        Icon: Columns2,
+        active: viewport.displayMode === 'split',
+        activeClassName: 'bg-[#2a313d] text-[#f58220]',
+        onClick: handleToggleSplitCompare,
+      });
+    }
+    return items;
+  }, [
+    handleToggleBaseReference,
+    handleToggleGrowthZone,
+    handleToggleMacroLocks,
+    handleToggleSemanticZones,
+    handleToggleSplitCompare,
+    handleUpdateViewport,
+    isBaseMeshVisible,
+    isHairStep,
+    isModelStep,
+    t.toolRail,
+    viewport.displayMode,
+    viewport.showFlowGuides,
+    viewport.showGrowthZone,
+    viewport.showMacroLocks,
+    viewport.showSemanticZones,
+  ]);
+
+  const handleBrandClick = useCallback(() => {
+    if (wizardStep === 'model') {
+      handleSelectDisplayMode('original');
+    } else if (wizardStep === 'semantics') {
+      if (!viewport.showSemanticZones || viewport.displayMode === 'original') {
+        handleToggleSemanticZones();
+      }
+    } else {
+      handleSelectDisplayMode('converted');
+    }
+  }, [
+    handleSelectDisplayMode,
+    handleToggleSemanticZones,
+    viewport.displayMode,
+    viewport.showSemanticZones,
+    wizardStep,
+  ]);
+
+  const shader = config.shader;
+  const textureMode = config.trace.textureMode;
+
+  const pluginRenderDrawerContent = isHairStep ? (
+    <>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-[11px] text-[#9aa1ae]">
+          {t.toolRail.uvColorInheritance}
+        </span>
+        <div className="grid grid-cols-2 gap-1 p-1 bg-[#111317] rounded-md">
+          {(
+            [
+              { id: 'alongStrand', label: t.toolRail.uvAlongStrand },
+              { id: 'rootOnly', label: t.toolRail.uvRootOnly },
+            ] as { id: TextureSamplingMode; label: string }[]
+          ).map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => handleUpdateTextureMode(m.id)}
+              className={`py-1 px-2 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                textureMode === m.id
+                  ? 'bg-[#2a2f3a] text-white'
+                  : 'text-[#8e96a4] hover:text-white'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <MiniSlider
+        label={t.toolRail.normalTransfer}
+        value={shader.normalTransfer}
+        min={0}
+        max={1}
+        step={0.02}
+        display={`${Math.round(shader.normalTransfer * 100)}%`}
+        onChange={(normalTransfer) => handleUpdateShader({ normalTransfer })}
+      />
+
+      <MiniSlider
+        label={t.toolRail.anisotropyStrength}
+        value={shader.anisotropyStrength}
+        min={0}
+        max={1.4}
+        step={0.02}
+        display={shader.anisotropyStrength.toFixed(2)}
+        onChange={(anisotropyStrength) =>
+          handleUpdateShader({ anisotropyStrength })
+        }
+      />
+
+      <MiniSlider
+        label={t.toolRail.rimTransmission}
+        value={shader.rimTransmission}
+        min={0}
+        max={1.3}
+        step={0.02}
+        display={shader.rimTransmission.toFixed(2)}
+        onChange={(rimTransmission) => handleUpdateShader({ rimTransmission })}
+      />
+
+      <MiniSlider
+        label={t.toolRail.rootAO}
+        value={shader.rootAO}
+        min={0}
+        max={1}
+        step={0.02}
+        display={`${Math.round(shader.rootAO * 100)}%`}
+        onChange={(rootAO) => handleUpdateShader({ rootAO })}
+      />
+
+      <MiniSlider
+        label={t.toolRail.fiberMicroDetail}
+        value={shader.fiberMicroDetail}
+        min={0}
+        max={1}
+        step={0.02}
+        display={`${Math.round(shader.fiberMicroDetail * 100)}%`}
+        onChange={(fiberMicroDetail) =>
+          handleUpdateShader({ fiberMicroDetail })
+        }
+      />
+
+      <MiniSlider
+        label={t.toolRail.colorSaturation}
+        value={shader.colorSaturation}
+        min={0.5}
+        max={1.5}
+        step={0.02}
+        display={`${Math.round(shader.colorSaturation * 100)}%`}
+        onChange={(colorSaturation) => handleUpdateShader({ colorSaturation })}
+      />
+
+      <div className="h-px bg-white/10" />
+    </>
+  ) : null;
+
+  const topBarRightExtra =
+    enabledLocales.length > 1 ? (
+      <div
+        className="flex items-center p-0.5 bg-[#101216] border border-white/10 rounded-md text-[11px] font-mono"
+        title={t.topBar.languageTooltip}
+      >
+        {enabledLocales.map((lang) => {
+          const active = locale === lang;
+          return (
+            <button
+              key={lang}
+              type="button"
+              onClick={() => setLocale(lang)}
+              className={`px-2 py-1 rounded transition-colors uppercase cursor-pointer ${
+                active
+                  ? 'bg-[#2a2f3a] text-white font-semibold'
+                  : 'text-[#8e96a4] hover:text-white'
+              }`}
+            >
+              {lang}
+            </button>
+          );
+        })}
+      </div>
+    ) : null;
+
+  const viewportOverlaySlot = (
+    <svg
+      ref={sculptOverlaySvgRef}
+      className="hidden absolute inset-0 w-full h-full pointer-events-none z-10"
+    >
+      <circle
+        ref={sculptCircleRef}
+        cx={0}
+        cy={0}
+        r={68}
+        fill="none"
+        stroke="#f58220"
+        strokeWidth={1.75}
+        opacity={0.92}
+      />
+      <circle
+        ref={sculptCenterDotRef}
+        cx={0}
+        cy={0}
+        r={2.5}
+        fill="#f58220"
+        opacity={0.95}
+      />
+      <line
+        ref={sculptCutLineRef}
+        x1={0}
+        y1={0}
+        x2={0}
+        y2={0}
+        stroke="#fb7185"
+        strokeWidth={2.25}
+        strokeDasharray="7 5"
+        strokeLinecap="round"
+        className="hidden"
+      />
+      <circle
+        ref={sculptCutStartDotRef}
+        cx={0}
+        cy={0}
+        r={4}
+        fill="#fb7185"
+        className="hidden"
+      />
+      <circle
+        ref={sculptCutEndDotRef}
+        cx={0}
+        cy={0}
+        r={4}
+        fill="#fb7185"
+        className="hidden"
+      />
+    </svg>
+  );
+
+  const topCenterHudSlot =
+    wizardStep !== 'model' ? (
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 select-none">
+        <button
+          type="button"
+          onClick={handleToggleSemanticZones}
+          className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+            viewport.showSemanticZones
+              ? 'bg-[#212b38] border-[#60a5fa] text-white'
+              : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+          }`}
+        >
+          <ScanFace className="w-3.5 h-3.5 text-[#60a5fa]" />
+          <span>{t.viewportPreview.semanticMap}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleToggleMacroLocks}
+          className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+            viewport.showMacroLocks
+              ? 'bg-[#36222c] border-[#d67a94] text-white'
+              : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5 text-[#f08aa7]" />
+          <span>{t.viewportPreview.macroLocks}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleToggleGrowthZone}
+          className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+            viewport.showGrowthZone
+              ? 'bg-[#1d322c] border-[#38d39f] text-white'
+              : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+          }`}
+        >
+          <Sprout className="w-3.5 h-3.5 text-[#38d39f]" />
+          <span>{t.viewportPreview.growthRoots}</span>
+        </button>
+
+        {isHairStep && (
+          <button
+            type="button"
+            onClick={handleToggleBaseReference}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+              isBaseMeshVisible
+                ? 'bg-[#2a241e] border-[#f58220] text-white'
+                : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+            }`}
+          >
+            {isBaseMeshVisible ? (
+              <>
+                <Eye className="w-3.5 h-3.5 text-[#f58220]" />
+                <span>{t.viewportPreview.hideMannequin}</span>
+              </>
+            ) : (
+              <>
+                <EyeOff className="w-3.5 h-3.5 text-[#9aa1ae]" />
+                <span>{t.viewportPreview.showFaceContour}</span>
+              </>
+            )}
+          </button>
+        )}
+      </div>
+    ) : null;
+
+  const bottomCenterHudSlot = (
+    <>
+      {isHairStep && viewport.displayMode === 'split' && (
+        <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-4 py-2.5 rounded-lg bg-[#17191e] border border-white/15 shadow-lg select-none">
+          <span className="text-xs text-[#9aa1ae] whitespace-nowrap">
+            {t.app.splitRawGlb}
+          </span>
+          <input
+            type="range"
+            min={-0.48}
+            max={0.48}
+            step={0.01}
+            value={viewport.splitPosition}
+            onChange={(e) =>
+              handleUpdateViewport({
+                splitPosition: Number(e.target.value),
+              })
+            }
+            className="w-44 studio-slider"
+          />
+          <span className="text-xs font-medium text-white whitespace-nowrap">
+            {t.app.splitCleanHair}
+          </span>
+        </div>
+      )}
+
+      {rootEditMode && (
+        <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-2 rounded-lg bg-[#171a20] border border-[#f58220]/50 shadow-xl select-none max-w-[calc(100%-24px)] overflow-x-auto">
+          <div className="flex items-center gap-1.5 pr-2 border-r border-white/10 shrink-0">
+            <Crosshair className="w-3.5 h-3.5 text-[#f58220]" />
+            <span className="text-xs font-semibold text-white whitespace-nowrap">
+              {t.rootEdit.modeBadge}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-[#232730] text-[10px] font-mono text-[#c5cbd6] tabular-nums">
+              {stats?.hairRootPoints.length ?? 0}{' '}
+              {t.rootEdit.pointsCountSuffix}
+            </span>
+          </div>
+
+          {stats && stats.hairRootPoints.length > 0 && (
+            <div className="flex items-center gap-1 shrink-0">
+              {stats.hairRootPoints.map((_, idx) => {
+                const active = idx === selectedRootIndex;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => handleSelectRootPoint(idx)}
+                    className={`px-2 py-1 rounded text-[11px] font-mono transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#f58220] text-[#15171b] font-semibold'
+                        : 'bg-[#222630] text-[#c5cbd6] hover:bg-[#2c313d] hover:text-white'
+                    }`}
+                  >
+                    #{idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="w-px h-5 bg-white/10 shrink-0" />
+
+          <button
+            type="button"
+            onClick={handleAddRootPoint}
+            disabled={(stats?.hairRootPoints.length ?? 0) >= 12}
+            title={t.rootEdit.addTitle}
+            className="px-2.5 py-1 rounded bg-[#232730] hover:bg-[#2e3440] disabled:opacity-40 text-xs font-medium text-white flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#38d39f]" />
+            <span>{t.rootEdit.addBtn}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDeleteSelectedRootPoint}
+            disabled={!stats || stats.hairRootPoints.length === 0}
+            title={t.rootEdit.deleteTitle}
+            className="px-2.5 py-1 rounded bg-[#232730] hover:bg-[#3a2026] disabled:opacity-40 text-xs font-medium text-[#fda4af] hover:text-white flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>{t.rootEdit.deleteBtn}</span>
+          </button>
+
+          {stats?.isCustomRootPoints && (
+            <button
+              type="button"
+              onClick={handleResetRootPoints}
+              title={t.rootEdit.resetAutoTitle}
+              className="px-2 py-1 rounded bg-[#232730] hover:bg-[#2e3440] text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{t.rootEdit.resetAutoBtn}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => handleSetRootEditMode(false)}
+            className="px-2.5 py-1 rounded bg-[#f58220] hover:bg-[#ff9438] text-[#15171b] text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>{t.rootEdit.doneBtn}</span>
+          </button>
+        </div>
+      )}
+
+      {wizardStep === 'shape' &&
+        !rootEditMode &&
+        viewport.displayMode !== 'split' && (
+          <SculptAssetShelf
+            open={sculptShelfOpen}
+            sculpt={sculpt}
+            hasSculptEdits={Boolean(stats?.hasSculptEdits)}
+            deletedStrands={stats?.deletedStrands ?? 0}
+            disabledByPhysics={physics.enabled}
+            onToggleOpen={handleToggleSculptShelf}
+            onSelectTool={handleSelectSculptTool}
+            onExitSculpt={handleExitSculpt}
+            onUpdateSculpt={handleUpdateSculpt}
+            onResetSculpt={() => pluginRef.current?.resetSculptEdits()}
+          />
+        )}
+    </>
+  );
+
+  const bottomLeftHintSlot = rootEditMode ? (
+    <>
+      <span className="text-[#f58220] font-medium">{t.app.rootEditHint}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.ctrlZUndo}</span>
+    </>
+  ) : sculpt.enabled && !physics.enabled ? (
+    <>
+      <span className="text-[#f58220] font-medium">
+        {sculpt.tool === 'cut' ? t.app.sculptCutHint : t.app.sculptBrushHint}
+      </span>
+      {sculpt.tool !== 'cut' && (
+        <>
+          <span className="mx-1.5" aria-hidden="true">
+            ·
+          </span>
+          <span>{t.app.radiusShortcut}</span>
+        </>
+      )}
+      {(sculpt.tool === 'pinch' ||
+        sculpt.tool === 'growShrink' ||
+        sculpt.tool === 'puff') && (
+        <>
+          <span className="mx-1.5" aria-hidden="true">
+            ·
+          </span>
+          <span>{t.app.altInvertShortcut}</span>
+        </>
+      )}
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.ctrlZUndo}</span>
+    </>
+  ) : brush.enabled ? (
+    <>
+      <span className="text-[#f58220] font-medium">
+        {t.app.brushActiveHint}
+      </span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.mmbOrbit}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.rmbPan}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.ctrlZUndo}</span>
+    </>
+  ) : (
+    <>
+      <span>{t.app.lmbMmbOrbit}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.rmbShiftPan}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>{t.app.renderLightShortcut}</span>
+      <span className="mx-1.5" aria-hidden="true">
+        ·
+      </span>
+      <span>
+        {formatCameraViewLabel(cameraBasis.viewKey, cameraBasis.projection)}
+      </span>
+    </>
+  );
+
+  const resolvedPipelineImages = useMemo<PipelineStageImages>(
+    () => ({
+      ...DEFAULT_PIPELINE_IMAGES,
+      ...pipelineImages,
+    }),
+    [pipelineImages]
+  );
+
+  const inspectorSidebarSlot = (
+    <PropertiesSidebar
+      wizardStep={wizardStep}
+      config={config}
+      physics={physics}
+      brush={brush}
+      rootEditMode={rootEditMode}
+      selectedRootIndex={selectedRootIndex}
+      exportSpace={exportSpace}
+      activePreset={activePreset}
+      activeExample={activeExample}
+      stats={stats}
+      loading={loading}
+      exportingGlb={exportingGlb}
+      canUndo={history.status.canUndo}
+      canRedo={history.status.canRedo}
+      showKeyedPreview={viewport.showKeyedPreview ?? true}
+      onToggleKeyedPreview={(showKeyedPreview) =>
+        handleUpdateViewport({ showKeyedPreview })
+      }
+      onOpenPipelineGuide={() => setSplashOpen(true)}
+      onSelectStep={handleSelectStep}
+      onSelectPreset={handleSelectPreset}
+      onUpdateConfig={handleUpdateConfig}
+      onUpdatePhysics={handleUpdatePhysics}
+      onTriggerPhysicsImpulse={() => pluginRef.current?.triggerPhysicsImpulse()}
+      onResetPhysics={() => pluginRef.current?.resetPhysicsState()}
+      onUpdateBrush={handleUpdateBrush}
+      onToggleRootEditMode={handleToggleRootEditMode}
+      onSelectRootPoint={handleSelectRootPoint}
+      onAddRootPoint={handleAddRootPoint}
+      onDeleteSelectedRootPoint={handleDeleteSelectedRootPoint}
+      onResetRootPoints={handleResetRootPoints}
+      onUndo={handleUndo}
+      onRedo={handleRedo}
+      onClearBrush={() => pluginRef.current?.clearBrushStrokes()}
+      onLoadExample={handleLoadExample}
+      onUploadFile={handleUploadFile}
+      onChangeExportSpace={setExportSpace}
+      onExportAlembic={handleExportAlembic}
+      onExportMetaHumanBundle={handleExportMetaHumanBundle}
+      onExportBlenderOBJ={handleExportBlenderOBJ}
+      onExportCurvesJSON={handleExportCurvesJSON}
+      onExportGLB={handleExportGLB}
+    />
+  );
+
+  const workspaceModalSlot = (
+    <PipelineSplashModal
+      open={splashOpen}
+      hasLoadedModel={Boolean(stats)}
+      images={resolvedPipelineImages}
+      onUploadFile={handleUploadFile}
+      onSelectExample={handleLoadExample}
+      onDismiss={handleDismissSplash}
+    />
+  );
+
+  return (
+    <StudioWorkspaceShell
+      canvasContainerRef={canvasContainerRef}
+      brandTitle="Mesh2Hair"
+      onBrandClick={handleBrandClick}
+      canUndo={history.status.canUndo}
+      canRedo={history.status.canRedo}
+      undoTitle={t.topBar.undoTitle}
+      redoTitle={t.topBar.redoTitle}
+      onUndo={handleUndo}
+      onRedo={handleRedo}
+      topBarTabs={topBarTabs}
+      topBarRightExtra={topBarRightExtra}
+      uploadLabel={t.topBar.uploadGlb}
+      onUploadFile={handleUploadFile}
+      manipMode={manipMode}
+      pluginModalToolActive={brush.enabled || sculpt.enabled || rootEditMode}
+      pluginManipTools={pluginManipTools}
+      pluginOverlayTools={pluginOverlayTools}
+      pluginRenderDrawerContent={pluginRenderDrawerContent}
+      renderMenuOpen={renderMenuOpen}
+      showGrid={viewport.showGrid}
+      sunAzimuth={viewport.sunAzimuth}
+      sunElevation={viewport.sunElevation}
+      sidebarOpen={sidebarOpen}
+      toolRailLabels={{
+        orbit: t.toolRail.orbit,
+        translate: t.toolRail.translate,
+        rotate: t.toolRail.rotate,
+        scale: t.toolRail.scale,
+        resetTransform: t.toolRail.resetTransform,
+        renderMenu: t.toolRail.renderMenu,
+        renderDrawerTitle: t.toolRail.renderDrawerTitle,
+        closeRenderMenu: t.toolRail.closeRenderMenu,
+        grid: t.toolRail.grid,
+        hideSidebar: t.toolRail.hideSidebar,
+        showSidebar: t.toolRail.showSidebar,
+        sunAzimuth: t.toolRail.sunAzimuth,
+        sunElevation: t.toolRail.sunElevation,
+      }}
+      axisGizmoLabels={{
+        sphereTitle: t.axisGizmo.sphereTitle,
+        toOrthoTitle: t.axisGizmo.toOrthoTitle,
+        toPerspTitle: t.axisGizmo.toPerspTitle,
+        frameSelectedTitle: t.axisGizmo.frameSelectedTitle,
+        homeTitle: t.axisGizmo.homeTitle,
+      }}
+      cameraBasis={cameraBasis}
+      onSelectManipMode={handleSelectManipMode}
+      onResetTransform={() => engineRef.current?.resetModelTransform()}
+      onToggleRenderMenu={() => setRenderMenuOpen((v) => !v)}
+      onToggleGrid={() =>
+        handleUpdateViewport({ showGrid: !viewport.showGrid })
+      }
+      onToggleSidebar={() => setSidebarOpen((v) => !v)}
+      onUpdateSun={(patch) => handleUpdateViewport(patch)}
+      onSelectCameraPreset={(preset: CameraPreset) =>
+        engineRef.current?.setCameraPreset(preset)
+      }
+      onOrbitDrag={(dx, dy) => engineRef.current?.orbitByDelta(dx, dy)}
+      onToggleProjection={() => engineRef.current?.toggleProjection()}
+      onFrameSelected={() => engineRef.current?.frameModel()}
+      viewportOverlaySlot={viewportOverlaySlot}
+      topCenterHudSlot={topCenterHudSlot}
+      bottomCenterHudSlot={bottomCenterHudSlot}
+      bottomLeftHintSlot={bottomLeftHintSlot}
+      inspectorSidebarSlot={inspectorSidebarSlot}
+      workspaceModalSlot={workspaceModalSlot}
+      loading={loading}
+      loadingLabel={t.app.loadingPipeline}
+      errorMsg={errorMsg}
+      closeErrorLabel={t.app.closeError}
+      onClearError={() => setErrorMsg(null)}
+      dropPromptLabel={t.app.dropGlbPrompt}
+    />
+  );
+}

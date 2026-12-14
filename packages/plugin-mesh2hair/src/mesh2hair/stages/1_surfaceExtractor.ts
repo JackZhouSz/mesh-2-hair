@@ -1,0 +1,573 @@
+import * as THREE from 'three';
+
+export interface TexturePixelBuffer {
+  width: number;
+  height: number;
+  pixels: Uint8ClampedArray;
+  luma: Float32Array;
+  flipY: boolean;
+}
+
+export interface IntermediateSurfaceMesh {
+  name: string;
+  normalizationScale: number;
+  normalizationOffset: [number, number, number];
+  boundsMin: THREE.Vector3;
+  boundsMax: THREE.Vector3;
+  center: THREE.Vector3;
+  normalizedSourceGroup: THREE.Group;
+  rawPositions: Float32Array;
+  rawNormals: Float32Array;
+  rawUVs: Float32Array;
+  rawGreenScores: Float32Array;
+  triRawIndices: Uint32Array;
+  triWeldedIndices: Uint32Array;
+  triSamplerIndex: Int32Array;
+  weldedPositions: Float32Array;
+  weldedRawNormals: Float32Array;
+  samplers: (TexturePixelBuffer | null)[];
+  fallbackColors: THREE.Color[];
+}
+
+function srgbByteToLinear(byteVal: number): number {
+  const c = byteVal / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+export function extractTexturePixelBuffer(
+  texture: THREE.Texture | null | undefined,
+  maxResolution = 1024
+): TexturePixelBuffer | null {
+  if (!texture || !texture.image) return null;
+
+  // Headless / WebWorker / Node.js support for THREE.DataTexture or raw { data, width, height }
+  const rawImg = texture.image as {
+    data?: ArrayLike<number>;
+    width?: number;
+    height?: number;
+  };
+  if (
+    rawImg.data &&
+    typeof rawImg.width === 'number' &&
+    typeof rawImg.height === 'number' &&
+    rawImg.width > 0 &&
+    rawImg.height > 0
+  ) {
+    const srcW = rawImg.width;
+    const srcH = rawImg.height;
+    const scale = Math.min(1, maxResolution / Math.max(srcW, srcH));
+    const width = Math.max(16, Math.round(srcW * scale));
+    const height = Math.max(16, Math.round(srcH * scale));
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    const luma = new Float32Array(width * height);
+    const channels = Math.max(
+      3,
+      Math.round(rawImg.data.length / (srcW * srcH))
+    );
+
+    for (let y = 0; y < height; y++) {
+      const sy = Math.min(srcH - 1, Math.floor((y / height) * srcH));
+      for (let x = 0; x < width; x++) {
+        const sx = Math.min(srcW - 1, Math.floor((x / width) * srcW));
+        const sp = (sy * srcW + sx) * channels;
+        const dp = (y * width + x) * 4;
+        const r = rawImg.data[sp] ?? 0;
+        const g = rawImg.data[sp + 1] ?? 0;
+        const b = rawImg.data[sp + 2] ?? 0;
+        const a = channels >= 4 ? (rawImg.data[sp + 3] ?? 255) : 255;
+        pixels[dp] = r;
+        pixels[dp + 1] = g;
+        pixels[dp + 2] = b;
+        pixels[dp + 3] = a;
+        luma[y * width + x] = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      }
+    }
+
+    return {
+      width,
+      height,
+      pixels,
+      luma,
+      flipY: Boolean(texture.flipY),
+    };
+  }
+
+  if (typeof document === 'undefined') return null;
+  const img = texture.image as
+    | HTMLImageElement
+    | HTMLCanvasElement
+    | ImageBitmap;
+  const srcW = (img as HTMLImageElement).naturalWidth || img.width || 0;
+  const srcH = (img as HTMLImageElement).naturalHeight || img.height || 0;
+  if (srcW <= 0 || srcH <= 0) return null;
+
+  const scale = Math.min(1, maxResolution / Math.max(srcW, srcH));
+  const width = Math.max(16, Math.round(srcW * scale));
+  const height = Math.max(16, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+
+  ctx.drawImage(img as CanvasImageSource, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  const luma = new Float32Array(width * height);
+  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+    luma[i] =
+      (0.299 * pixels[p] + 0.587 * pixels[p + 1] + 0.114 * pixels[p + 2]) / 255;
+  }
+
+  return {
+    width,
+    height,
+    pixels,
+    luma,
+    flipY: Boolean(texture.flipY),
+  };
+}
+
+export interface ChromaPigmentSample {
+  r: number;
+  g: number;
+  b: number;
+  cleanR: number;
+  cleanG: number;
+  cleanB: number;
+  greenScore: number;
+  spillScore: number;
+}
+
+/**
+ * Evaluates perceptual chroma-key green dominance (`greenScore` for skin cutout)
+ * and continuous melanin green-bleed contamination (`spillScore` for color compensation,
+ * catching yellow-olive / chartreuse mixtures where `G <= R` on brown hair borders).
+ */
+export function evaluateChromaAndSpillSrgb(
+  rs: number,
+  gs: number,
+  bs: number,
+  rLin: number,
+  gLin: number,
+  bLin: number,
+  outScores: { greenScore: number; spillScore: number }
+): void {
+  const primaryExcess = Math.max(0, gs - Math.max(rs, bs));
+  // Catch anti-aliased lime/chartreuse skin fringe where G >= 0.96*R and B is suppressed,
+  // while keeping warm blonde/auburn/brown hair (where R > G * 1.04) at 0.00 skin penalty.
+  let limeFringe = 0;
+  if (gs >= rs * 0.95 && gs > bs + 0.075) {
+    const rbBase = 0.72 * rs + 0.28 * bs;
+    const gate = Math.min(1, Math.max(0, (gs - rs * 0.95) / 0.1));
+    limeFringe = Math.max(0, gs - rbBase) * 0.54 * gate;
+  }
+  outScores.greenScore = Math.max(
+    primaryExcess,
+    Math.min(1, primaryExcess * 0.76 + limeFringe)
+  );
+
+  // Natural hair melanin curve in linear RGB satisfies gLin <= ~0.53*rLin + 0.47*bLin
+  // across black, brown, auburn, golden blonde, ash blonde, and neutral grey/white hair.
+  // Even 10-25% green-key bleed into brown hair creates yellow-olive where gLin >> naturalGMax.
+  const naturalGMax = 0.52 * rLin + 0.48 * bLin;
+  const linExcess = Math.max(0, gLin - naturalGMax);
+  const relLinSpill =
+    linExcess > 0.003
+      ? linExcess / Math.max(0.035, gLin + 0.22 * rLin)
+      : 0;
+  const srgbOliveExcess =
+    gs > bs + 0.05 ? Math.max(0, gs - (0.64 * rs + 0.36 * bs)) : 0;
+
+  outScores.spillScore = Math.min(
+    1,
+    Math.max(
+      outScores.greenScore * 1.35,
+      relLinSpill * 1.18,
+      srgbOliveExcess * 1.25
+    )
+  );
+}
+
+const UV_LOOKAHEAD_DIRS: readonly [number, number][] = [
+  [-1, 0],
+  [1, 0],
+  [0, -1],
+  [0, 1],
+  [-0.7071, -0.7071],
+  [0.7071, -0.7071],
+  [-0.7071, 0.7071],
+  [0.7071, 0.7071],
+];
+const UV_LOOKAHEAD_RADII: readonly number[] = [4, 10, 18, 28];
+
+/**
+ * Bilinearly samples true linear RGB pigment, computes perceptual chroma-key green score +
+ * olive/chartreuse spill score, and finds a clean multi-ring interior hair UV candidate
+ * (skipping empty black UV-atlas padding gutters).
+ */
+export function samplePigmentAndChroma(
+  sampler: TexturePixelBuffer | null,
+  fallbackColor: THREE.Color,
+  u: number,
+  v: number,
+  out: {
+    r: number;
+    g: number;
+    b: number;
+    cleanR?: number;
+    cleanG?: number;
+    cleanB?: number;
+    greenScore: number;
+    spillScore?: number;
+  }
+): void {
+  const scores = { greenScore: 0, spillScore: 0 };
+  if (!sampler) {
+    out.r = fallbackColor.r;
+    out.g = fallbackColor.g;
+    out.b = fallbackColor.b;
+    const rs = Math.pow(Math.max(0, out.r), 1 / 2.2);
+    const gs = Math.pow(Math.max(0, out.g), 1 / 2.2);
+    const bs = Math.pow(Math.max(0, out.b), 1 / 2.2);
+    evaluateChromaAndSpillSrgb(rs, gs, bs, out.r, out.g, out.b, scores);
+    out.greenScore = scores.greenScore;
+    out.spillScore = scores.spillScore;
+    out.cleanR = out.r;
+    out.cleanG = out.g;
+    out.cleanB = out.b;
+    return;
+  }
+
+  const uu = ((u % 1) + 1) % 1;
+  const vvRaw = ((v % 1) + 1) % 1;
+  const vv = sampler.flipY ? 1 - vvRaw : vvRaw;
+
+  const fx = uu * (sampler.width - 1);
+  const fy = vv * (sampler.height - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(sampler.width - 1, x0 + 1);
+  const y1 = Math.min(sampler.height - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+
+  const p00 = (y0 * sampler.width + x0) * 4;
+  const p10 = (y0 * sampler.width + x1) * 4;
+  const p01 = (y1 * sampler.width + x0) * 4;
+  const p11 = (y1 * sampler.width + x1) * 4;
+
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+
+  const rByte =
+    sampler.pixels[p00] * w00 +
+    sampler.pixels[p10] * w10 +
+    sampler.pixels[p01] * w01 +
+    sampler.pixels[p11] * w11;
+  const gByte =
+    sampler.pixels[p00 + 1] * w00 +
+    sampler.pixels[p10 + 1] * w10 +
+    sampler.pixels[p01 + 1] * w01 +
+    sampler.pixels[p11 + 1] * w11;
+  const bByte =
+    sampler.pixels[p00 + 2] * w00 +
+    sampler.pixels[p10 + 2] * w10 +
+    sampler.pixels[p01 + 2] * w01 +
+    sampler.pixels[p11 + 2] * w11;
+
+  const rLin = srgbByteToLinear(rByte);
+  const gLin = srgbByteToLinear(gByte);
+  const bLin = srgbByteToLinear(bByte);
+
+  const rs = rByte / 255;
+  const gs = gByte / 255;
+  const bs = bByte / 255;
+  evaluateChromaAndSpillSrgb(rs, gs, bs, rLin, gLin, bLin, scores);
+
+  out.r = rLin;
+  out.g = gLin;
+  out.b = bLin;
+  out.greenScore = scores.greenScore;
+  out.spillScore = scores.spillScore;
+
+  let cleanR = rLin;
+  let cleanG = gLin;
+  let cleanB = bLin;
+
+  if (scores.spillScore > 0.015) {
+    let bestCost = scores.spillScore;
+    const baseByteSum = rByte + gByte + bByte;
+    const minValidByteSum = baseByteSum > 24 ? 16 : 4;
+    const resScale = Math.max(
+      0.5,
+      Math.min(2.0, Math.max(sampler.width, sampler.height) / 1024)
+    );
+    const candScores = { greenScore: 0, spillScore: 0 };
+
+    for (let ri = 0; ri < UV_LOOKAHEAD_RADII.length; ri++) {
+      const step = Math.max(1, Math.round(UV_LOOKAHEAD_RADII[ri] * resScale));
+      const distPenalty = ri * 0.012;
+      for (let di = 0; di < UV_LOOKAHEAD_DIRS.length; di++) {
+        const dir = UV_LOOKAHEAD_DIRS[di];
+        const nx = Math.max(
+          0,
+          Math.min(sampler.width - 1, Math.round(fx + dir[0] * step))
+        );
+        const ny = Math.max(
+          0,
+          Math.min(sampler.height - 1, Math.round(fy + dir[1] * step))
+        );
+        const np = (ny * sampler.width + nx) * 4;
+        const nr = sampler.pixels[np];
+        const ng = sampler.pixels[np + 1];
+        const nb = sampler.pixels[np + 2];
+        // Skip empty pitch-black UV-atlas background padding outside UV islands
+        if (nr + ng + nb < minValidByteSum) continue;
+
+        const nRLin = srgbByteToLinear(nr);
+        const nGLin = srgbByteToLinear(ng);
+        const nBLin = srgbByteToLinear(nb);
+        evaluateChromaAndSpillSrgb(
+          nr / 255,
+          ng / 255,
+          nb / 255,
+          nRLin,
+          nGLin,
+          nBLin,
+          candScores
+        );
+        const cost = candScores.spillScore + distPenalty;
+        if (cost < bestCost) {
+          bestCost = cost;
+          cleanR = nRLin;
+          cleanG = nGLin;
+          cleanB = nBLin;
+        }
+      }
+      if (bestCost < 0.025) break;
+    }
+  }
+
+  out.cleanR = cleanR;
+  out.cleanG = cleanG;
+  out.cleanB = cleanB;
+}
+
+/**
+ * Stage 1: Extracts, normalizes, and topologically welds triangles & textures from any THREE.Object3D.
+ */
+export function extractIntermediateSurface(
+  rawRoot: THREE.Object3D,
+  name = 'model',
+  targetHeight = 1.8
+): IntermediateSurfaceMesh {
+  rawRoot.updateMatrixWorld(true);
+
+  const rawBox = new THREE.Box3().setFromObject(rawRoot);
+  if (rawBox.isEmpty()) {
+    rawBox.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5));
+  }
+  const rawSize = rawBox.getSize(new THREE.Vector3());
+  const rawCenter = rawBox.getCenter(new THREE.Vector3());
+  const maxDim = Math.max(0.001, rawSize.x, rawSize.y, rawSize.z);
+
+  const normScale = targetHeight / maxDim;
+  const offsetX = -rawCenter.x;
+  const offsetY = -rawBox.min.y;
+  const offsetZ = -rawCenter.z;
+
+  const normMatrix = new THREE.Matrix4()
+    .makeScale(normScale, normScale, normScale)
+    .multiply(new THREE.Matrix4().makeTranslation(offsetX, offsetY, offsetZ));
+
+  const normalizedSourceGroup = new THREE.Group();
+  normalizedSourceGroup.add(rawRoot.clone(true));
+  normalizedSourceGroup.position.set(
+    offsetX * normScale,
+    offsetY * normScale,
+    offsetZ * normScale
+  );
+  normalizedSourceGroup.scale.setScalar(normScale);
+  normalizedSourceGroup.updateMatrixWorld(true);
+
+  const samplers: (TexturePixelBuffer | null)[] = [];
+  const fallbackColors: THREE.Color[] = [];
+  const meshEntries: {
+    geometry: THREE.BufferGeometry;
+    worldMat: THREE.Matrix4;
+    normalMat: THREE.Matrix3;
+    samplerIdx: number;
+  }[] = [];
+
+  const texCache = new Map<THREE.Texture, TexturePixelBuffer | null>();
+
+  rawRoot.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+    const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+    let tex: THREE.Texture | null = null;
+    let fallbackColor = new THREE.Color('#6e4e3a');
+
+    if (mat && 'map' in mat && mat.map instanceof THREE.Texture) {
+      tex = mat.map;
+    }
+    if (mat && 'color' in mat && mat.color instanceof THREE.Color) {
+      fallbackColor = mat.color.clone();
+    }
+
+    let sampler: TexturePixelBuffer | null = null;
+    if (tex) {
+      if (texCache.has(tex)) {
+        sampler = texCache.get(tex) ?? null;
+      } else {
+        sampler = extractTexturePixelBuffer(tex);
+        texCache.set(tex, sampler);
+      }
+    }
+
+    const samplerIdx = samplers.length;
+    samplers.push(sampler);
+    fallbackColors.push(fallbackColor);
+
+    const worldMat = new THREE.Matrix4().multiplyMatrices(
+      normMatrix,
+      obj.matrixWorld
+    );
+    const normalMat = new THREE.Matrix3().getNormalMatrix(worldMat);
+
+    meshEntries.push({
+      geometry: obj.geometry,
+      worldMat,
+      normalMat,
+      samplerIdx,
+    });
+  });
+
+  const vertPos: number[] = [];
+  const vertNorm: number[] = [];
+  const vertUV: number[] = [];
+  const vertGreen: number[] = [];
+  const triRaw: number[] = [];
+  const triWelded: number[] = [];
+  const triSampler: number[] = [];
+
+  const weldMap = new Map<string, number>();
+  const weldedPos: number[] = [];
+  const weldedNormSum: number[] = [];
+  const weldQuant = 750;
+
+  const vTmp = new THREE.Vector3();
+  const nTmp = new THREE.Vector3();
+  const cOut = { r: 0, g: 0, b: 0, greenScore: 0 };
+
+  const boundsMin = new THREE.Vector3(Infinity, Infinity, Infinity);
+  const boundsMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+
+  for (const entry of meshEntries) {
+    const geo = entry.geometry;
+    const posAttr = geo.getAttribute('position');
+    if (!posAttr) continue;
+    const normAttr = geo.getAttribute('normal');
+    const uvAttr = geo.getAttribute('uv');
+    const indexAttr = geo.getIndex();
+
+    const baseRaw = vertPos.length / 3;
+    const rawToWelded = new Uint32Array(posAttr.count);
+    const sampler = samplers[entry.samplerIdx];
+    const fbColor = fallbackColors[entry.samplerIdx];
+
+    for (let i = 0; i < posAttr.count; i++) {
+      vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(entry.worldMat);
+      if (normAttr) {
+        nTmp
+          .fromBufferAttribute(normAttr, i)
+          .applyMatrix3(entry.normalMat)
+          .normalize();
+      } else {
+        nTmp.set(0, 1, 0);
+      }
+
+      const u = uvAttr ? uvAttr.getX(i) : 0.5;
+      const v = uvAttr ? uvAttr.getY(i) : 0.5;
+      samplePigmentAndChroma(sampler, fbColor, u, v, cOut);
+
+      vertPos.push(vTmp.x, vTmp.y, vTmp.z);
+      vertNorm.push(nTmp.x, nTmp.y, nTmp.z);
+      vertUV.push(u, v);
+      vertGreen.push(cOut.greenScore);
+
+      boundsMin.min(vTmp);
+      boundsMax.max(vTmp);
+
+      const key = `${Math.round(vTmp.x * weldQuant)}_${Math.round(
+        vTmp.y * weldQuant
+      )}_${Math.round(vTmp.z * weldQuant)}`;
+      let wIdx = weldMap.get(key);
+      if (wIdx === undefined) {
+        wIdx = weldedPos.length / 3;
+        weldMap.set(key, wIdx);
+        weldedPos.push(vTmp.x, vTmp.y, vTmp.z);
+        weldedNormSum.push(nTmp.x, nTmp.y, nTmp.z);
+      } else {
+        weldedNormSum[wIdx * 3] += nTmp.x;
+        weldedNormSum[wIdx * 3 + 1] += nTmp.y;
+        weldedNormSum[wIdx * 3 + 2] += nTmp.z;
+      }
+      rawToWelded[i] = wIdx;
+    }
+
+    const triCount = indexAttr
+      ? Math.floor(indexAttr.count / 3)
+      : Math.floor(posAttr.count / 3);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
+      const i1 = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
+
+      triRaw.push(baseRaw + i0, baseRaw + i1, baseRaw + i2);
+      triWelded.push(rawToWelded[i0], rawToWelded[i1], rawToWelded[i2]);
+      triSampler.push(entry.samplerIdx);
+    }
+  }
+
+  if (boundsMin.x === Infinity) {
+    boundsMin.set(-0.5, 0, -0.5);
+    boundsMax.set(0.5, targetHeight, 0.5);
+  }
+  const center = boundsMin.clone().add(boundsMax).multiplyScalar(0.5);
+
+  const W = weldedPos.length / 3;
+  const weldedRawNormals = new Float32Array(W * 3);
+  for (let i = 0; i < W; i++) {
+    const nx = weldedNormSum[i * 3];
+    const ny = weldedNormSum[i * 3 + 1];
+    const nz = weldedNormSum[i * 3 + 2];
+    const len = Math.hypot(nx, ny, nz) || 1;
+    weldedRawNormals[i * 3] = nx / len;
+    weldedRawNormals[i * 3 + 1] = ny / len;
+    weldedRawNormals[i * 3 + 2] = nz / len;
+  }
+
+  return {
+    name,
+    normalizationScale: normScale,
+    normalizationOffset: [offsetX, offsetY, offsetZ],
+    boundsMin,
+    boundsMax,
+    center,
+    normalizedSourceGroup,
+    rawPositions: new Float32Array(vertPos),
+    rawNormals: new Float32Array(vertNorm),
+    rawUVs: new Float32Array(vertUV),
+    rawGreenScores: new Float32Array(vertGreen),
+    triRawIndices: new Uint32Array(triRaw),
+    triWeldedIndices: new Uint32Array(triWelded),
+    triSamplerIndex: new Int32Array(triSampler),
+    weldedPositions: new Float32Array(weldedPos),
+    weldedRawNormals,
+    samplers,
+    fallbackColors,
+  };
+}
