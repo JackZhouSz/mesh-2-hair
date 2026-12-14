@@ -1950,9 +1950,10 @@ export class ChaosHairSimulator {
         this.deformedSides[idx + 1] = sy;
         this.deformedSides[idx + 2] = sz;
 
-        const fnx = ty * sz - tz * sy;
-        const fny = tz * sx - tx * sz;
-        const fnz = tx * sy - ty * sx;
+        // Keep the same side × tangent frame as the traced strand.
+        const fnx = sy * tz - sz * ty;
+        const fny = sz * tx - sx * tz;
+        const fnz = sx * ty - sy * tx;
         const fnl = Math.hypot(fnx, fny, fnz) || 1;
         this.deformedNormals[idx] = fnx / fnl;
         this.deformedNormals[idx + 1] = fny / fnl;
