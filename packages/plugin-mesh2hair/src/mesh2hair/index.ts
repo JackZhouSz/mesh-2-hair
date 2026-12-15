@@ -3,6 +3,7 @@ export * from './presets';
 export * from './targetFitting';
 export * from './groomExportContract';
 export * from './serializers';
+export * from './zipBundler';
 export * from './alembicExporter';
 export {
   Mesh2HairPipeline,

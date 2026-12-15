@@ -346,6 +346,7 @@ export function solveSurfaceFlowField(
     cleanB: 0.15,
     greenScore: 0,
     spillScore: 0,
+    accessoryScore: 0,
   };
   const qSample = {
     r: 0.3,
@@ -356,7 +357,16 @@ export function solveSurfaceFlowField(
     cleanB: 0.15,
     greenScore: 0,
     spillScore: 0,
+    accessoryScore: 0,
   };
+  const qRawR = new Float32Array(7);
+  const qRawG = new Float32Array(7);
+  const qRawB = new Float32Array(7);
+  const qCleanR = new Float32Array(7);
+  const qCleanG = new Float32Array(7);
+  const qCleanB = new Float32Array(7);
+  const qSpills = new Float32Array(7);
+  const qAccs = new Float32Array(7);
   const quadUV = new Float32Array(14);
   const uvDir = { du: 0, dv: 0, confidence: 0 };
 
@@ -509,8 +519,8 @@ export function solveSurfaceFlowField(
     }
 
     // 7-point triangle UV quadrature (centroid, 3 corners, 3 edge midpoints):
-    // 1) Yields crisp, anti-aliased greenScore so thin green fringe triangles don't survive as hair slivers
-    // 2) Weights extracted hair pigment strongly toward the CLEANEST (lowest-spill) corner/edge of straddling triangles!
+    // 1) Yields crisp, anti-aliased greenScore & accessoryScore so cuff boundaries stay razor-sharp
+    // 2) Isolates majority-hair triangles from cyan cuff bleed AND majority-accessory triangles from hair/green bleed!
     quadUV[0] = cu;
     quadUV[1] = cv;
     quadUV[2] = u0;
@@ -529,6 +539,7 @@ export function solveSurfaceFlowField(
     samplePigmentAndChroma(sampler, fbColor, cu, cv, cOut);
 
     let sumGScore = cOut.greenScore * 1.4;
+    let sumAccScore = (cOut.accessoryScore ?? 0) * 1.4;
     let sumGW = 1.4;
     let maxG = Math.max(
       cOut.greenScore,
@@ -536,21 +547,21 @@ export function solveSurfaceFlowField(
       mesh.rawGreenScores[r1],
       mesh.rawGreenScores[r2]
     );
+    let maxAcc = cOut.accessoryScore ?? 0;
     let greenHitCount = cOut.greenScore > 0.11 ? 1 : 0;
+    let accHitCount = (cOut.accessoryScore ?? 0) > 0.14 ? 1 : 0;
 
-    // Inverse-spill weighting: if 1 corner of a boundary triangle is in brown hair (spill=0)
-    // and 2 corners touch green skin (spill=0.7), the clean corner gets >98% of the color weight!
-    const cSpill0 = cOut.spillScore ?? 0;
-    const wCent = 1 / (0.0008 + cSpill0 * cSpill0 * cSpill0 + cSpill0 * 0.08);
-    let rawRSum = cOut.r * wCent;
-    let rawGSum = cOut.g * wCent;
-    let rawBSum = cOut.b * wCent;
-    let cleanRSum = (cOut.cleanR ?? cOut.r) * wCent;
-    let cleanGSum = (cOut.cleanG ?? cOut.g) * wCent;
-    let cleanBSum = (cOut.cleanB ?? cOut.b) * wCent;
-    let colWSum = wCent;
-    let minSpill = cSpill0;
-    let avgSpillSum = cSpill0;
+    qRawR[0] = cOut.r;
+    qRawG[0] = cOut.g;
+    qRawB[0] = cOut.b;
+    qCleanR[0] = cOut.cleanR ?? cOut.r;
+    qCleanG[0] = cOut.cleanG ?? cOut.g;
+    qCleanB[0] = cOut.cleanB ?? cOut.b;
+    qSpills[0] = cOut.spillScore ?? 0;
+    qAccs[0] = cOut.accessoryScore ?? 0;
+
+    let minSpill = qSpills[0];
+    let avgSpillSum = qSpills[0];
 
     for (let q = 1; q < 7; q++) {
       samplePigmentAndChroma(
@@ -562,23 +573,62 @@ export function solveSurfaceFlowField(
       );
       const qG = qSample.greenScore;
       const qSpill = qSample.spillScore ?? 0;
+      const qAcc = qSample.accessoryScore ?? 0;
       const qAreaW = q <= 3 ? 0.85 : 1.05;
       sumGScore += qG * qAreaW;
+      sumAccScore += qAcc * qAreaW;
       sumGW += qAreaW;
       if (qG > maxG) maxG = qG;
+      if (qAcc > maxAcc) maxAcc = qAcc;
       if (qG > 0.11) greenHitCount++;
+      if (qAcc > 0.14) accHitCount++;
       if (qSpill < minSpill) minSpill = qSpill;
       avgSpillSum += qSpill;
 
+      qRawR[q] = qSample.r;
+      qRawG[q] = qSample.g;
+      qRawB[q] = qSample.b;
+      qCleanR[q] = qSample.cleanR ?? qSample.r;
+      qCleanG[q] = qSample.cleanG ?? qSample.g;
+      qCleanB[q] = qSample.cleanB ?? qSample.b;
+      qSpills[q] = qSpill;
+      qAccs[q] = qAcc;
+    }
+
+    const avgAcc = sumAccScore / sumGW;
+    const accMajorityBoost =
+      accHitCount >= 5 ? 0.12 : accHitCount >= 4 ? 0.06 : 0;
+    const accessoryScore = Math.min(
+      1,
+      avgAcc * 0.66 + maxAcc * 0.34 + accMajorityBoost * maxAcc
+    );
+    const isMajorityAccessory = accHitCount >= 4 || avgAcc >= 0.22;
+
+    let rawRSum = 0,
+      rawGSum = 0,
+      rawBSum = 0,
+      cleanRSum = 0,
+      cleanGSum = 0,
+      cleanBSum = 0,
+      colWSum = 0;
+
+    for (let q = 0; q < 7; q++) {
+      const qSpill = qSpills[q];
+      const qAcc = qAccs[q];
+      const baseW = q === 0 ? 1.0 : q <= 3 ? 0.9 : 1.0;
+      // Majority-hair triangles penalize both green spill AND accessory corners so straddling hair keeps pure melanin;
+      // Majority-accessory triangles weight strongly toward pure accessory texels so cuffs preserve crisp cyan pigment!
+      const penalty = isMajorityAccessory
+        ? Math.max(0, 0.65 - qAcc) + qSpill * 0.5
+        : Math.max(qSpill, qAcc * 1.35);
       const wCol =
-        (q <= 3 ? 0.9 : 1.0) /
-        (0.0008 + qSpill * qSpill * qSpill + qSpill * 0.08);
-      rawRSum += qSample.r * wCol;
-      rawGSum += qSample.g * wCol;
-      rawBSum += qSample.b * wCol;
-      cleanRSum += (qSample.cleanR ?? qSample.r) * wCol;
-      cleanGSum += (qSample.cleanG ?? qSample.g) * wCol;
-      cleanBSum += (qSample.cleanB ?? qSample.b) * wCol;
+        baseW / (0.0008 + penalty * penalty * penalty + penalty * 0.08);
+      rawRSum += qRawR[q] * wCol;
+      rawGSum += qRawG[q] * wCol;
+      rawBSum += qRawB[q] * wCol;
+      cleanRSum += qCleanR[q] * wCol;
+      cleanGSum += qCleanG[q] * wCol;
+      cleanBSum += qCleanB[q] * wCol;
       colWSum += wCol;
     }
 
@@ -638,6 +688,7 @@ export function solveSurfaceFlowField(
       cleanCb: triCleanB,
       greenScore,
       greenSpill,
+      accessoryScore,
       area,
       cavity,
       yNorm,

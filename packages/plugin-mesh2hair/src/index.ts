@@ -9,18 +9,33 @@ export {
   type TranslationCatalog,
 } from './i18n';
 export * from './mesh2hair';
+export {
+  clearWorkspaceProjectFromIndexedDb,
+  createProjectDocumentV1,
+  loadWorkspaceProjectFromIndexedDb,
+  parseProjectFromJsonString,
+  saveWorkspaceProjectToIndexedDb,
+  serializeProjectToJsonString,
+  type Mesh2HairProjectFileV1,
+  type PersistedWorkspaceBundle,
+} from './projectPersistence';
 export type {
   BaseMeshVisibility,
+  BlenderMetaHumanZipResult,
   ExampleModelAsset,
   ExampleModelId,
+  ExportDestinationId,
   ExportPreviewConfig,
   HairStats,
   HairViewportSettings,
   Mesh2HairPluginCallbacks,
   Mesh2HairPluginController,
   Mesh2HairPluginHistorySlice,
+  ReferenceHeadSummary,
   SculptOverlayState,
   SemanticBrushConfig,
+  TargetFitFailureKind,
+  TargetFitStatus,
   TargetHeadSummary,
   ViewDisplayMode,
   WizardStepId,

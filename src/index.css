@@ -1,8 +1,10 @@
 @import "tailwindcss" source(none);
-@source "./";
-@source "../packages/plugin-mesh2hair/src";
-@source "../packages/studio-engine/src";
 @source "../index.html";
+@source "./**/*.{ts,tsx}";
+@source "../packages/studio-engine/src/**/*.{ts,tsx}";
+@source "../packages/plugin-mesh2hair/src/**/*.{ts,tsx}";
+@source not "../node_modules";
+@source not "../dist";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {

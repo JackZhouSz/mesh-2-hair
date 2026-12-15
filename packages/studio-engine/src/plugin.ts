@@ -98,6 +98,14 @@ export interface StudioPluginInstance<TApi = unknown> {
   /** Invoked on drag release when a plugin's custom TransformControls target finishes moving */
   onTransformGizmoCommit?(object: THREE.Object3D): void;
 
+  /**
+   * Optional custom world-space focus bounding box for `frameModel()` and camera view presets
+   * (e.g. active fitted target head cranial region + fitted hair strands).
+   */
+  getCustomFocusBounds?(
+    targetBox: THREE.Box3
+  ): { forwardSignZ?: 1 | -1 } | boolean;
+
   /** Clean up GPU geometries, NodeMaterials, textures, and state */
   dispose?(): void;
 }

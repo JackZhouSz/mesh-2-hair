@@ -145,9 +145,9 @@ export function StudioWorkspaceShell({
         onUploadFile={onUploadFile}
       />
 
-      <div className="flex-1 flex min-h-0 relative">
+      <div className="flex-1 flex flex-col sm:flex-row min-h-0 relative">
         <main
-          className="flex-1 relative min-w-0 h-full overflow-hidden"
+          className="flex-1 relative min-w-0 min-h-0 h-full overflow-hidden"
           onDragOver={(e) => {
             e.preventDefault();
             if (onUploadFile) setIsDragOver(true);

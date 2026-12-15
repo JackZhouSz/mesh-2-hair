@@ -42,6 +42,7 @@ const _sunDir = new THREE.Vector3(0.45, 0.72, 0.52).normalize();
 const _offsetVec = new THREE.Vector3();
 const _spherical = new THREE.Spherical();
 const _box = new THREE.Box3();
+const _childBox = new THREE.Box3();
 const _boxCenter = new THREE.Vector3();
 const _boxSize = new THREE.Vector3();
 const _rayMouse = new THREE.Vector2();
@@ -898,7 +899,7 @@ export class StudioViewportEngine {
     const height = Math.max(1, this.container.clientHeight);
     const aspect = width / height;
     const target = this.orbitControls.target;
-    const dist = Math.max(0.4, this.activeCamera.position.distanceTo(target));
+    const dist = Math.max(0.04, this.activeCamera.position.distanceTo(target));
 
     if (this.projection === 'perspective') {
       this.projection = 'orthographic';
@@ -931,7 +932,7 @@ export class StudioViewportEngine {
         .copy(this.orthoCamera.position)
         .sub(target)
         .normalize()
-        .multiplyScalar(Math.max(0.55, newDist));
+        .multiplyScalar(Math.max(0.04, newDist));
       this.perspCamera.position.copy(target).add(_offsetVec);
       this.perspCamera.up.copy(this.orthoCamera.up);
       this.perspCamera.lookAt(target);
@@ -950,47 +951,213 @@ export class StudioViewportEngine {
     this.requestRender();
   }
 
-  public setCameraPreset(preset: CameraPreset): void {
-    const target = this.orbitControls.target.clone();
-    const dist = Math.max(
-      1.6,
-      Math.min(5, this.activeCamera.position.distanceTo(target))
+  private computeVisibleObjectBounds(
+    root: THREE.Object3D,
+    outBox: THREE.Box3
+  ): void {
+    root.updateMatrixWorld(true);
+    outBox.makeEmpty();
+
+    const visit = (node: THREE.Object3D): void => {
+      if (!node.visible) return;
+      if (
+        node instanceof THREE.Mesh ||
+        node instanceof THREE.Line ||
+        node instanceof THREE.LineSegments ||
+        node instanceof THREE.Points
+      ) {
+        const geo = node.geometry as THREE.BufferGeometry | undefined;
+        const pos = geo?.getAttribute('position');
+        if (geo && pos && pos.count > 0) {
+          if (!geo.boundingBox) {
+            geo.computeBoundingBox();
+          }
+          if (geo.boundingBox && !geo.boundingBox.isEmpty()) {
+            _childBox.copy(geo.boundingBox).applyMatrix4(node.matrixWorld);
+            outBox.union(_childBox);
+          }
+        }
+      }
+      const children = node.children;
+      for (let i = 0; i < children.length; i++) {
+        visit(children[i]);
+      }
+    };
+
+    visit(root);
+  }
+
+  private resolveFocusBounds(outBox: THREE.Box3): {
+    hasBounds: boolean;
+    isCustom: boolean;
+    forwardSignZ: 1 | -1;
+  } {
+    outBox.makeEmpty();
+    for (const p of this.plugins) {
+      if (typeof p.instance.getCustomFocusBounds === 'function') {
+        const res = p.instance.getCustomFocusBounds(outBox);
+        if (res && !outBox.isEmpty()) {
+          const forwardSignZ =
+            typeof res === 'object' && res.forwardSignZ === -1 ? -1 : 1;
+          return { hasBounds: true, isCustom: true, forwardSignZ };
+        }
+        outBox.makeEmpty();
+      }
+    }
+
+    this.computeVisibleObjectBounds(this.subjectRoot, outBox);
+    return {
+      hasBounds: !outBox.isEmpty(),
+      isCustom: false,
+      forwardSignZ: 1,
+    };
+  }
+
+  private computeFitDistanceForBox(
+    size: THREE.Vector3,
+    isCustom: boolean
+  ): { fitDist: number; orthoHeight: number } {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    const aspect = width / height;
+
+    const halfFovRad = THREE.MathUtils.degToRad(this.perspCamera.fov * 0.5);
+    const tanHalfVert = Math.max(0.15, Math.tan(halfFovRad));
+    const tanHalfHoriz = Math.max(0.15, tanHalfVert * aspect);
+
+    const sx = Math.max(0.01, size.x);
+    const sy = Math.max(0.01, size.y);
+    const sz = Math.max(0.01, size.z);
+    const maxHorizHalf = Math.max(sx, sz) * 0.5;
+    const margin = isCustom ? 1.18 : 1.06;
+    const depthPad = isCustom ? maxHorizHalf : maxHorizHalf * 0.45;
+
+    const distVert = (sy * 0.5 * margin) / tanHalfVert + depthPad;
+    const distHoriz = (maxHorizHalf * margin) / tanHalfHoriz + depthPad;
+    const fitDist = Math.max(0.06, distVert, distHoriz);
+    const orthoHeight = Math.max(
+      sy * 1.18,
+      (maxHorizHalf * 2 * 1.18) / Math.max(0.2, aspect)
+    );
+    return { fitDist, orthoHeight };
+  }
+
+  private syncCameraClipAndControlsForFocus(
+    box: THREE.Box3,
+    fitDist: number,
+    orthoHeight: number
+  ): void {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    const aspect = width / height;
+
+    const maxCoord = Math.max(
+      1,
+      Math.abs(box.min.x),
+      Math.abs(box.max.x),
+      Math.abs(box.min.y),
+      Math.abs(box.max.y),
+      Math.abs(box.min.z),
+      Math.abs(box.max.z)
+    );
+    const span = Math.max(
+      0.02,
+      box.max.x - box.min.x,
+      box.max.y - box.min.y,
+      box.max.z - box.min.z
     );
 
+    this.perspCamera.near = Math.max(0.002, Math.min(0.05, fitDist * 0.015));
+    this.perspCamera.far = Math.max(
+      100,
+      maxCoord * 12 + fitDist * 30 + span * 40
+    );
+    this.perspCamera.updateProjectionMatrix();
+
+    this.orthoCamera.left = (-orthoHeight * aspect) / 2;
+    this.orthoCamera.right = (orthoHeight * aspect) / 2;
+    this.orthoCamera.top = orthoHeight / 2;
+    this.orthoCamera.bottom = -orthoHeight / 2;
+    this.orthoCamera.near = -this.perspCamera.far;
+    this.orthoCamera.far = this.perspCamera.far;
+    this.orthoCamera.updateProjectionMatrix();
+
+    this.orbitControls.minDistance = Math.max(
+      0.02,
+      Math.min(0.55, fitDist * 0.14)
+    );
+    this.orbitControls.maxDistance = Math.max(
+      14,
+      maxCoord * 6 + fitDist * 14
+    );
+  }
+
+  public setCameraPreset(preset: CameraPreset): void {
+    const focus = this.resolveFocusBounds(_box);
+    const target = this.orbitControls.target.clone();
+    let dist = Math.max(0.08, this.activeCamera.position.distanceTo(target));
+    let targetOrthoZoom = this.orthoCamera.zoom;
+
+    if (focus.hasBounds) {
+      _box.getCenter(_boxCenter);
+      _box.getSize(_boxSize);
+      _boxCenter.y =
+        _box.min.y + _boxSize.y * (focus.isCustom ? 0.5 : 0.52);
+      target.copy(_boxCenter);
+      const { fitDist, orthoHeight } = this.computeFitDistanceForBox(
+        _boxSize,
+        focus.isCustom
+      );
+      this.syncCameraClipAndControlsForFocus(_box, fitDist, orthoHeight);
+      dist = fitDist;
+      targetOrthoZoom = 1;
+    } else {
+      dist = Math.max(1.6, Math.min(5, dist));
+    }
+
+    const fwdSign = focus.forwardSignZ;
     const nextPos = new THREE.Vector3();
     const nextUp = new THREE.Vector3(0, 1, 0);
 
     switch (preset) {
       case 'front':
-        nextPos.set(target.x, target.y, target.z + dist);
+        nextPos.set(target.x, target.y, target.z + dist * fwdSign);
         this.viewKey = 'front';
         break;
       case 'back':
-        nextPos.set(target.x, target.y, target.z - dist);
+        nextPos.set(target.x, target.y, target.z - dist * fwdSign);
         this.viewKey = 'back';
         break;
       case 'right':
-        nextPos.set(target.x + dist, target.y, target.z);
+        nextPos.set(target.x + dist * fwdSign, target.y, target.z);
         this.viewKey = 'right';
         break;
       case 'left':
-        nextPos.set(target.x - dist, target.y, target.z);
+        nextPos.set(target.x - dist * fwdSign, target.y, target.z);
         this.viewKey = 'left';
         break;
       case 'top':
-        nextPos.set(target.x, target.y + dist, target.z + 0.002);
+        nextPos.set(target.x, target.y + dist, target.z + dist * 0.002 * fwdSign);
         nextUp.set(0, 1, 0);
         this.viewKey = 'top';
         break;
       case 'bottom':
-        nextPos.set(target.x, target.y - dist, target.z + 0.002);
+        nextPos.set(target.x, target.y - dist, target.z + dist * 0.002 * fwdSign);
         nextUp.set(0, 1, 0);
         this.viewKey = 'bottom';
         break;
       case 'home':
       default:
-        target.set(0, 0.96, 0);
-        nextPos.set(0.42, 1.08, 2.38);
+        if (focus.hasBounds) {
+          _offsetVec
+            .set(0.18 * fwdSign, 0.06, 0.98 * fwdSign)
+            .normalize()
+            .multiplyScalar(dist);
+          nextPos.copy(target).add(_offsetVec);
+        } else {
+          target.set(0, 0.96, 0);
+          nextPos.set(0.42, 1.08, 2.38);
+        }
         this.viewKey =
           this.projection === 'orthographic' ? 'ortho' : 'perspective';
         break;
@@ -1001,7 +1168,7 @@ export class StudioViewportEngine {
       targetPos: nextPos,
       targetLookAt: target,
       targetUp: nextUp,
-      targetOrthoZoom: this.orthoCamera.zoom,
+      targetOrthoZoom,
     };
     this.lastTickTime = performance.now();
     this.emitCameraBasis(true);
@@ -1009,23 +1176,31 @@ export class StudioViewportEngine {
   }
 
   public frameModel(): void {
-    _box.setFromObject(this.subjectRoot);
-    if (_box.isEmpty()) {
+    const focus = this.resolveFocusBounds(_box);
+    if (!focus.hasBounds) {
       this.setCameraPreset('home');
       return;
     }
 
     _box.getCenter(_boxCenter);
     _box.getSize(_boxSize);
-    const maxDim = Math.max(0.8, _boxSize.x, _boxSize.y, _boxSize.z);
-    _boxCenter.y = _box.min.y + _boxSize.y * 0.54;
+    _boxCenter.y = _box.min.y + _boxSize.y * (focus.isCustom ? 0.5 : 0.52);
 
-    const fitDist = maxDim * 1.28;
+    const { fitDist, orthoHeight } = this.computeFitDistanceForBox(
+      _boxSize,
+      focus.isCustom
+    );
+    this.syncCameraClipAndControlsForFocus(_box, fitDist, orthoHeight);
+
     _offsetVec
       .copy(this.activeCamera.position)
       .sub(this.orbitControls.target);
-    if (_offsetVec.lengthSq() < 0.001) {
-      _offsetVec.set(0.42, 0.14, 2.35);
+    if (_offsetVec.lengthSq() < 1e-6) {
+      _offsetVec.set(
+        0.18 * focus.forwardSignZ,
+        0.06,
+        0.98 * focus.forwardSignZ
+      );
     }
     _offsetVec.normalize().multiplyScalar(fitDist);
 
@@ -1167,11 +1342,21 @@ export class StudioViewportEngine {
           this.transition.targetLookAt
         );
 
-        if (posDist < 0.003 && targetDist < 0.003) {
+        const arriveEps = Math.max(
+          0.0005,
+          this.transition.targetPos.distanceTo(this.transition.targetLookAt) *
+            0.002
+        );
+
+        if (posDist < arriveEps && targetDist < arriveEps) {
           this.activeCamera.position.copy(this.transition.targetPos);
           this.orbitControls.target.copy(this.transition.targetLookAt);
           this.activeCamera.up.copy(this.transition.targetUp);
           this.activeCamera.lookAt(this.orbitControls.target);
+          if (this.projection === 'orthographic') {
+            this.orthoCamera.zoom = this.transition.targetOrthoZoom;
+            this.orthoCamera.updateProjectionMatrix();
+          }
           this.transition.active = false;
           const prevDamping = this.orbitControls.enableDamping;
           this.orbitControls.enableDamping = false;

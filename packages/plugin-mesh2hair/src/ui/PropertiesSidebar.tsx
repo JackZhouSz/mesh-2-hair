@@ -2,29 +2,37 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   BookOpen,
+  Check,
+  ChevronRight,
+  Columns2,
+  Copy,
   Crosshair,
   Download,
   Eye,
-  FileCode2,
   FileJson,
+  Focus,
   Paintbrush,
   Pause,
   Play,
   Plus,
   Redo2,
+  RefreshCw,
   RotateCcw,
   Shield,
   Trash2,
   Undo2,
   Upload,
-  X,
   Zap,
 } from 'lucide-react';
+import type { CameraBasisState } from '@vibegameengine/studio-engine';
 import { useI18n } from '../i18n';
 import {
   LIBRARY_STYLE_PRESETS,
   countFilteredExportStrands,
+  createDefaultGroomExportTransform,
+  createDefaultReferenceOverlayAdjustment,
   createGroomExportFilter,
   deriveGroomExportPreset,
   type ChaosPhysicsConfig,
@@ -41,18 +49,26 @@ import {
   type HeadMotionPreset,
   type ManualTriangleZoneCode,
   type Mesh2HairPipelineConfig,
+  type ReferenceOverlayAdjustment,
   type SemanticZoneToggle,
+  type TargetImportFrame,
+  type TopologyCompatibilityResult,
 } from '../mesh2hair';
 import type {
   ExampleModelId,
+  ExportDestinationId,
   HairStats,
+  ReferenceHeadSummary,
   SemanticBrushConfig,
+  TargetFitFailureKind,
+  TargetFitStatus,
   TargetHeadSummary,
   WizardStepId,
 } from '../types';
 
 interface PropertiesSidebarProps {
   wizardStep: WizardStepId;
+  exportDestination: ExportDestinationId;
   config: Mesh2HairPipelineConfig;
   physics: ChaosPhysicsConfig;
   brush: SemanticBrushConfig;
@@ -64,8 +80,18 @@ interface PropertiesSidebarProps {
   exportPreviewEnabled: boolean;
   exportPreviewShowGuides: boolean;
   exportPreviewShowTargetHead: boolean;
+  exportCompareSource: boolean;
+  activeCameraViewKey: CameraBasisState['viewKey'];
   exportBoundsCm: GroomExportBoundsCm | null;
+  referenceHeadSummary: ReferenceHeadSummary | null;
+  referenceOverlayVisible: boolean;
+  referenceOverlayAdjustment: ReferenceOverlayAdjustment;
+  topologyCompatibility: TopologyCompatibilityResult | null;
   targetHeadSummary: TargetHeadSummary | null;
+  targetFitStatus: TargetFitStatus;
+  targetFitFailureKind: TargetFitFailureKind;
+  failedTargetName: string | null;
+  targetImportFrame: TargetImportFrame;
   physicalExportMetrics: GroomPhysicalExportMetrics | null;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
@@ -78,6 +104,7 @@ interface PropertiesSidebarProps {
   onToggleKeyedPreview?: (showKeyed: boolean) => void;
   onOpenPipelineGuide?: () => void;
   onSelectStep: (step: WizardStepId) => void;
+  onChangeExportDestination: (dest: ExportDestinationId) => void;
   onSelectPreset: (presetId: HairStylePresetId) => void;
   onUpdateConfig: (next: Mesh2HairPipelineConfig) => void;
   onUpdatePhysics: (patch: Partial<ChaosPhysicsConfig>) => void;
@@ -94,14 +121,32 @@ interface PropertiesSidebarProps {
   onClearBrush: () => void;
   onLoadExample: (exampleId: ExampleModelId) => void;
   onUploadFile: (file: File) => void;
+  onUploadReferenceHeadFile: (file: File) => void;
+  onClearReferenceHead: () => void;
+  onUseTargetAsReference: () => void;
+  onUseReferenceAsTarget: () => void;
+  onToggleReferenceOverlay: (visible: boolean) => void;
+  onPreviewReferenceOverlayAdjustment: (
+    next: ReferenceOverlayAdjustment
+  ) => void;
+  onCommitReferenceOverlayAdjustment: (
+    next: ReferenceOverlayAdjustment
+  ) => void;
+  onSaveProjectJson: () => void;
+  onLoadProjectJsonFile: (file: File) => void;
   onUploadTargetHeadFile: (file: File) => void;
   onClearTargetHead: () => void;
+  onRefreshTargetFit: () => void;
+  onChangeTargetImportFrame: (frame: TargetImportFrame) => void;
   onChangeExportSpace: (space: GroomCoordinateSpace) => void;
   onChangeExportFilter: (filter: GroomExportFilter) => void;
   onChangeExportTransform: (next: GroomExportTransform) => void;
   onToggleExportPreview: (enabled: boolean) => void;
   onToggleExportPreviewGuides: (showGuides: boolean) => void;
   onToggleExportPreviewTargetHead: (showTargetHead: boolean) => void;
+  onToggleExportCompareSource: (compare: boolean) => void;
+  onSelectExportCameraView: (view: 'front' | 'side' | 'back') => void;
+  onFrameExportFit: () => void;
   onExportAlembic: () => void;
   onExportMetaHumanBundle: () => void;
   onExportBlenderOBJ: () => void;
@@ -118,6 +163,7 @@ interface SliderRowProps {
   format?: (val: number) => string;
   live?: boolean;
   debounceMs?: number;
+  onLivePreview?: (val: number) => void;
   onChange: (val: number) => void;
 }
 
@@ -130,6 +176,7 @@ function SliderRow({
   format,
   live = false,
   debounceMs = 260,
+  onLivePreview,
   onChange,
 }: SliderRowProps) {
   const [draftValue, setDraftValue] = useState<number | null>(null);
@@ -137,6 +184,8 @@ function SliderRow({
   const timerRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onLivePreviewRef = useRef(onLivePreview);
+  onLivePreviewRef.current = onLivePreview;
 
   useEffect(() => {
     return () => {
@@ -162,6 +211,7 @@ function SliderRow({
 
   const handleInputChange = useCallback(
     (nextVal: number) => {
+      onLivePreviewRef.current?.(nextVal);
       if (live) {
         onChangeRef.current(nextVal);
         return;
@@ -213,6 +263,7 @@ function SliderRow({
 
 export function PropertiesSidebar({
   wizardStep,
+  exportDestination,
   config,
   physics,
   brush,
@@ -220,10 +271,22 @@ export function PropertiesSidebar({
   selectedRootIndex,
   exportSpace,
   exportFilter,
+  exportTransform,
   exportPreviewEnabled,
   exportPreviewShowGuides,
   exportPreviewShowTargetHead,
+  exportCompareSource,
+  activeCameraViewKey,
+  exportBoundsCm,
+  referenceHeadSummary,
+  referenceOverlayVisible,
+  referenceOverlayAdjustment,
+  topologyCompatibility,
   targetHeadSummary,
+  targetFitStatus,
+  targetFitFailureKind,
+  failedTargetName,
+  targetImportFrame,
   physicalExportMetrics,
   activePreset,
   activeExample,
@@ -236,6 +299,7 @@ export function PropertiesSidebar({
   onToggleKeyedPreview,
   onOpenPipelineGuide,
   onSelectStep,
+  onChangeExportDestination,
   onSelectPreset,
   onUpdateConfig,
   onUpdatePhysics,
@@ -252,13 +316,28 @@ export function PropertiesSidebar({
   onClearBrush,
   onLoadExample,
   onUploadFile,
+  onUploadReferenceHeadFile,
+  onClearReferenceHead,
+  onUseTargetAsReference,
+  onUseReferenceAsTarget,
+  onToggleReferenceOverlay,
+  onPreviewReferenceOverlayAdjustment,
+  onCommitReferenceOverlayAdjustment,
+  onSaveProjectJson,
+  onLoadProjectJsonFile,
   onUploadTargetHeadFile,
   onClearTargetHead,
+  onRefreshTargetFit,
+  onChangeTargetImportFrame,
   onChangeExportSpace,
   onChangeExportFilter,
+  onChangeExportTransform,
   onToggleExportPreview,
   onToggleExportPreviewGuides,
   onToggleExportPreviewTargetHead,
+  onToggleExportCompareSource,
+  onSelectExportCameraView,
+  onFrameExportFit,
   onExportAlembic,
   onExportMetaHumanBundle,
   onExportBlenderOBJ,
@@ -272,13 +351,20 @@ export function PropertiesSidebar({
   const [facialSubTab, setFacialSubTab] = useState<
     'mustache' | 'stubble' | 'beard' | 'eyebrows'
   >('mustache');
+  const [exportCheckFitOpen, setExportCheckFitOpen] = useState(false);
+  const [exportOverlayAdjustOpen, setExportOverlayAdjustOpen] = useState(false);
+  const [exportAdvancedOpen, setExportAdvancedOpen] = useState(false);
+  const [copiedSdk, setCopiedSdk] = useState(false);
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
+  const referenceHeadFileInputRef = useRef<HTMLInputElement | null>(null);
   const targetHeadFileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectJsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stepItems: { id: WizardStepId; num: string; label: string }[] = [
     { id: 'model', ...t.sidebar.steps.model },
     { id: 'semantics', ...t.sidebar.steps.semantics },
     { id: 'shape', ...t.sidebar.steps.shape },
+    { id: 'export', ...t.sidebar.steps.export },
     { id: 'simulation', ...t.sidebar.steps.simulation },
   ];
 
@@ -366,17 +452,60 @@ export function PropertiesSidebar({
     (matchingExportCurves > 0 ||
       (exportFilter.includeMannequin && exportFilter.preset !== 'scalpOnly'));
 
+  const scalpIncludeChecked = exportFilter.headHair;
+  const facialIncludeChecked =
+    exportFilter.preset !== 'scalpOnly' &&
+    (exportFilter.mustache ||
+      exportFilter.beard ||
+      exportFilter.stubble ||
+      exportFilter.eyebrows);
+
+  const handleToggleIncludeScalp = () => {
+    const nextHead = !scalpIncludeChecked;
+    const isScalpPreset = exportFilter.preset === 'scalpOnly';
+    const nextFlags: Omit<GroomExportFilter, 'preset'> = {
+      headHair: nextHead,
+      mustache: isScalpPreset ? false : exportFilter.mustache,
+      beard: isScalpPreset ? false : exportFilter.beard,
+      stubble: isScalpPreset ? false : exportFilter.stubble,
+      eyebrows: isScalpPreset ? false : exportFilter.eyebrows,
+      includeMannequin: isScalpPreset ? false : exportFilter.includeMannequin,
+    };
+    onChangeExportFilter({
+      ...nextFlags,
+      preset: deriveGroomExportPreset(nextFlags),
+    });
+  };
+
+  const handleToggleIncludeFacial = () => {
+    const nextFacial = !facialIncludeChecked;
+    const isScalpPreset = exportFilter.preset === 'scalpOnly';
+    const nextFlags: Omit<GroomExportFilter, 'preset'> = {
+      headHair: exportFilter.headHair,
+      mustache: nextFacial,
+      beard: nextFacial,
+      stubble: nextFacial,
+      eyebrows: nextFacial,
+      includeMannequin: isScalpPreset ? false : exportFilter.includeMannequin,
+    };
+    onChangeExportFilter({
+      ...nextFlags,
+      preset: deriveGroomExportPreset(nextFlags),
+    });
+  };
+
   const handleToggleExportGroup = (
     field: keyof Omit<GroomExportFilter, 'preset'>,
     checked: boolean
   ) => {
+    const isScalpPreset = exportFilter.preset === 'scalpOnly';
     const nextFlags: Omit<GroomExportFilter, 'preset'> = {
       headHair: exportFilter.headHair,
-      mustache: exportFilter.mustache,
-      beard: exportFilter.beard,
-      stubble: exportFilter.stubble,
-      eyebrows: exportFilter.eyebrows,
-      includeMannequin: exportFilter.includeMannequin,
+      mustache: isScalpPreset ? false : exportFilter.mustache,
+      beard: isScalpPreset ? false : exportFilter.beard,
+      stubble: isScalpPreset ? false : exportFilter.stubble,
+      eyebrows: isScalpPreset ? false : exportFilter.eyebrows,
+      includeMannequin: isScalpPreset ? false : exportFilter.includeMannequin,
       [field]: checked,
     };
     onChangeExportFilter({
@@ -384,6 +513,46 @@ export function PropertiesSidebar({
       preset: deriveGroomExportPreset(nextFlags),
     });
   };
+
+  const handleCopySdkConfig = () => {
+    if (!navigator.clipboard) return;
+    void navigator.clipboard
+      .writeText(JSON.stringify(config, null, 2))
+      .then(() => {
+        setCopiedSdk(true);
+        window.setTimeout(() => setCopiedSdk(false), 1800);
+      });
+  };
+
+  const isExportTransformDefault =
+    Math.abs(exportTransform.scale - 1) < 1e-4 &&
+    Math.abs(exportTransform.offsetXCm) < 1e-4 &&
+    Math.abs(exportTransform.offsetYCm) < 1e-4 &&
+    Math.abs(exportTransform.offsetZCm) < 1e-4;
+
+  const isReferenceAdjustmentDefault =
+    Math.abs(referenceOverlayAdjustment.scale - 1) < 1e-4 &&
+    Math.abs(referenceOverlayAdjustment.offsetXMm) < 1e-3 &&
+    Math.abs(referenceOverlayAdjustment.offsetYMm) < 1e-3 &&
+    Math.abs(referenceOverlayAdjustment.offsetZMm) < 1e-3 &&
+    Math.abs(referenceOverlayAdjustment.pitchDeg) < 1e-3;
+
+  const isExportDownloadBlocked =
+    !stats ||
+    loading ||
+    matchingExportCurves === 0 ||
+    targetFitStatus === 'fitting' ||
+    targetFitStatus === 'stale' ||
+    targetFitStatus === 'failed';
+  const isUnfittedExport = targetFitStatus === 'unfitted';
+  const activeTargetDisplayName =
+    targetHeadSummary?.name ??
+    (targetFitStatus === 'failed' ? failedTargetName : null);
+  const scriptBaseSlug = (stats?.modelName ?? 'character')
+    .replace(/\.[^.]+$/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'character';
 
   const semanticRows: {
     key:
@@ -453,8 +622,48 @@ export function PropertiesSidebar({
   ];
 
   return (
-    <aside className="w-[372px] h-full bg-[#17191e] border-l border-white/10 flex flex-col shrink-0 select-none z-20">
-      {/* Persistent Model Header & 4-Step Master Stepper */}
+    <aside className="w-full sm:w-[372px] max-w-full max-h-[56vh] sm:max-h-none sm:h-full bg-[#17191e] border-t sm:border-t-0 sm:border-l border-white/10 flex flex-col shrink-0 select-none z-20">
+      <input
+        ref={referenceHeadFileInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onUploadReferenceHeadFile(file);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={targetHeadFileInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onUploadTargetHeadFile(file);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={projectJsonFileInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onLoadProjectJsonFile(file);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Persistent Model Header & 5-Step Master Stepper */}
       <div className="px-4 pt-3.5 pb-3 border-b border-white/10 flex flex-col gap-2.5">
         <div className="flex flex-col gap-1">
           <h2 className="text-sm font-semibold text-white truncate">
@@ -466,7 +675,9 @@ export function PropertiesSidebar({
           </h2>
           {stats && (
             <div className="flex items-center flex-wrap gap-x-1.5 text-[11px] text-[#9aa1ae] font-mono tabular-nums">
-              {(wizardStep === 'shape' || wizardStep === 'simulation') &&
+              {(wizardStep === 'shape' ||
+                wizardStep === 'export' ||
+                wizardStep === 'simulation') &&
               stats.hasHairGenerated ? (
                 <>
                   <span className="text-[#e6e8ec] font-semibold">
@@ -503,7 +714,7 @@ export function PropertiesSidebar({
           )}
         </div>
 
-        <div className="grid grid-cols-4 gap-1 p-1 bg-[#111317] rounded-md">
+        <div className="grid grid-cols-5 gap-1 p-1 bg-[#111317] rounded-md">
           {stepItems.map((step) => {
             const active = wizardStep === step.id;
             const isLocked = step.id !== 'model' && !stats;
@@ -512,8 +723,9 @@ export function PropertiesSidebar({
                 key={step.id}
                 type="button"
                 disabled={isLocked}
+                title={`${step.num}. ${step.label}`}
                 onClick={() => onSelectStep(step.id)}
-                className={`py-1.5 px-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap truncate cursor-pointer disabled:opacity-35 disabled:pointer-events-none ${
+                className={`py-1.5 px-1 rounded text-[10.5px] font-medium transition-colors whitespace-nowrap truncate cursor-pointer disabled:opacity-35 disabled:pointer-events-none ${
                   active
                     ? 'bg-[#f58220] text-[#15171b] font-semibold'
                     : 'text-[#8e96a4] hover:text-[#e6e8ec]'
@@ -700,6 +912,57 @@ export function PropertiesSidebar({
                     })
                   }
                 />
+              </div>
+
+              <div className="pt-1 border-t border-white/8 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <label className="flex items-center gap-2 text-[#c5cbd6] cursor-pointer min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={config.segmentation.useAccessoryKey ?? true}
+                      onChange={(e) =>
+                        onUpdateConfig({
+                          ...config,
+                          segmentation: {
+                            ...config.segmentation,
+                            useAccessoryKey: e.target.checked,
+                          },
+                        })
+                      }
+                      className="accent-[#f58220] rounded shrink-0"
+                    />
+                    <span className="truncate">
+                      {t.sidebar.step1.accessoryKeyLabel}
+                    </span>
+                  </label>
+                  {stats && (stats.zoneTriangleCounts.accessory ?? 0) > 0 && (
+                    <span className="text-[11px] font-mono text-[#9aa1ae] tabular-nums shrink-0">
+                      {formatNumber(stats.zoneTriangleCounts.accessory ?? 0)}{' '}
+                      {t.sidebar.step1.accessoryKeyedCountSuffix}
+                    </span>
+                  )}
+                </div>
+
+                {(config.segmentation.useAccessoryKey ?? true) && (
+                  <SliderRow
+                    label={t.sidebar.step1.accessoryThresholdLabel}
+                    value={config.segmentation.accessoryThreshold ?? 0.16}
+                    min={0.05}
+                    max={0.55}
+                    step={0.01}
+                    format={(v) => v.toFixed(2)}
+                    onChange={(accessoryThreshold) =>
+                      onUpdateConfig({
+                        ...config,
+                        segmentation: {
+                          ...config.segmentation,
+                          useAccessoryKey: true,
+                          accessoryThreshold,
+                        },
+                      })
+                    }
+                  />
+                )}
               </div>
             </section>
           </>
@@ -2502,468 +2765,1379 @@ export function PropertiesSidebar({
                 </div>
               </div>
             </section>
+          </>
+        )}
 
-            <div className="h-px bg-white/10" />
-
-            {/* Blender 4.x & Unreal Engine 5 / MetaHuman Groom Export Hub */}
-            <section className="flex flex-col gap-3">
-              <h3 className="text-xs font-semibold text-white">
-                {t.sidebar.step4.exportTitle}
+        {wizardStep === 'export' && (
+          <div className="flex flex-col gap-5">
+            {/* Export Panel Header: "Export hair" + "Back to shape" */}
+            <div className="flex items-center justify-between gap-3 pb-3.5 border-b border-white/8">
+              <h3 className="text-xl font-bold tracking-tight text-white truncate">
+                {t.sidebar.exportStep.title}
               </h3>
+              <button
+                type="button"
+                onClick={() => onSelectStep('shape')}
+                className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {t.sidebar.exportStep.backToShape}
+              </button>
+            </div>
 
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] text-[#9aa1ae]">
-                  {t.sidebar.step4.exportCoordLabel}
-                </span>
-                <div className="grid grid-cols-1 gap-1 p-1 bg-[#111317] rounded-md">
-                  {exportSpaces.map((sp) => (
-                    <button
-                      key={sp.id}
-                      type="button"
-                      onClick={() => onChangeExportSpace(sp.id)}
-                      className={`py-1.5 px-2.5 text-left text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                        exportSpace === sp.id
-                          ? 'bg-[#2a2f3a] text-white'
-                          : 'text-[#8e96a4] hover:text-white'
-                      }`}
+            {/* DESTINATION: Unreal Engine vs Blender */}
+            <section className="flex flex-col gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
+                {t.sidebar.exportStep.destinationLabel}
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#1f2229] border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => onChangeExportDestination('unreal')}
+                  className={`py-2 px-3 rounded-lg text-xs transition-colors whitespace-nowrap truncate cursor-pointer ${
+                    exportDestination === 'unreal'
+                      ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+                      : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
+                  }`}
+                >
+                  {t.sidebar.exportStep.unrealTitle}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeExportDestination('blender')}
+                  className={`py-2 px-3 rounded-lg text-xs transition-colors whitespace-nowrap truncate cursor-pointer ${
+                    exportDestination === 'blender'
+                      ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+                      : 'border border-transparent text-[#e6e8ec] hover:text-white font-medium'
+                  }`}
+                >
+                  {t.sidebar.exportStep.blenderTitle}
+                </button>
+              </div>
+              <p className="text-xs text-[#9aa1ae]">
+                {exportDestination === 'unreal'
+                  ? t.sidebar.exportStep.unrealSubtitle
+                  : t.sidebar.exportStep.blenderSubtitle}
+              </p>
+            </section>
+
+            {/* INCLUDE: Scalp hair & Facial hair */}
+            <section className="flex flex-col gap-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
+                {t.sidebar.exportStep.includeLabel}
+              </span>
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={scalpIncludeChecked}
+                  onClick={handleToggleIncludeScalp}
+                  className="flex items-center gap-2.5 py-1 text-left cursor-pointer group"
+                >
+                  <span
+                    className={`w-5 h-5 rounded-[6px] flex items-center justify-center transition-colors shrink-0 ${
+                      scalpIncludeChecked
+                        ? 'bg-[#f58220] border border-[#f58220] text-[#141518]'
+                        : 'bg-[#1f2229] border border-white/18 group-hover:border-white/35 text-transparent'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5 stroke-[3]" />
+                  </span>
+                  <span className="text-[13px] font-medium text-[#e6e8ec] group-hover:text-white whitespace-nowrap truncate">
+                    {t.sidebar.exportStep.scalpHair}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={facialIncludeChecked}
+                  onClick={handleToggleIncludeFacial}
+                  className="flex items-center gap-2.5 py-1 text-left cursor-pointer group"
+                >
+                  <span
+                    className={`w-5 h-5 rounded-[6px] flex items-center justify-center transition-colors shrink-0 ${
+                      facialIncludeChecked
+                        ? 'bg-[#f58220] border border-[#f58220] text-[#141518]'
+                        : 'bg-[#1f2229] border border-white/18 group-hover:border-white/35 text-transparent'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5 stroke-[3]" />
+                  </span>
+                  <span className="text-[13px] font-medium text-[#e6e8ec] group-hover:text-white whitespace-nowrap truncate">
+                    {t.sidebar.exportStep.facialHair}
+                  </span>
+                </button>
+              </div>
+            </section>
+
+            {/* REFERENCE METAHUMAN LOD0: Align to source mannequin (ear centres + crown) & bake LOD0 root anchors */}
+            <section className="flex flex-col gap-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
+                {t.sidebar.exportStep.referenceHeadLabel}
+              </span>
+
+              <div className="px-3.5 py-2.5 rounded-xl bg-[#1f2229] border border-white/10 flex items-center justify-between gap-2 min-h-[44px]">
+                {referenceHeadSummary ? (
+                  <>
+                    <span
+                      className="text-[13px] font-medium text-[#e6e8ec] truncate"
+                      title={referenceHeadSummary.name}
                     >
-                      {sp.label}
+                      {referenceHeadSummary.name}
+                    </span>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={loading || targetFitStatus === 'fitting'}
+                        onClick={() =>
+                          referenceHeadFileInputRef.current?.click()
+                        }
+                        className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.replaceBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loading || targetFitStatus === 'fitting'}
+                        onClick={() => {
+                          setExportOverlayAdjustOpen(false);
+                          onClearReferenceHead();
+                        }}
+                        className="text-xs font-medium text-[#9aa1ae] hover:text-white disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.clearBtn}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[13px] font-medium text-[#9aa1ae] truncate">
+                      metahuman-head.glb
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loading || targetFitStatus === 'fitting'}
+                      onClick={() => referenceHeadFileInputRef.current?.click()}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t.sidebar.exportStep.loadReferenceGlbBtn}
                     </button>
-                  ))}
-                </div>
+                  </>
+                )}
               </div>
 
-              {/* Independent Export Group Filter (does not alter Step 2/3 silhouette) */}
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-[#9aa1ae]">
-                    {t.sidebar.step4.exportFilterLabel}
-                  </span>
-                  <span className="text-[10px] font-mono text-[#c5cbd6]">
-                    {stats
-                      ? `${formatNumber(matchingExportCurves)} ${t.sidebar.step4.exportCurvesCountSuffix}`
-                      : '—'}
-                  </span>
-                </div>
+              {referenceHeadSummary ? (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#9aa1ae] min-w-0 truncate">
+                      <span className="text-[#38bdf8]">
+                        {formatNumber(referenceHeadSummary.anchoredScalpCount)}{' '}
+                        {t.sidebar.exportStep.referenceAnchorsUnit}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {formatNumber(referenceHeadSummary.triangleCount)}{' '}
+                        {t.sidebar.exportStep.referenceLod0TrisUnit}
+                      </span>
+                      {referenceHeadSummary.isPersistedAnchorsOnly && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#d6a266]">
+                            {t.sidebar.exportStep.referenceAnchorsPersistedBadge}
+                          </span>
+                        </>
+                      )}
+                    </div>
 
-                <div className="grid grid-cols-3 gap-1 p-1 bg-[#111317] rounded-md">
-                  {(
-                    [
-                      {
-                        id: 'allHair',
-                        label: t.sidebar.step4.exportPresets.allHair,
-                      },
-                      {
-                        id: 'scalpOnly',
-                        label: t.sidebar.step4.exportPresets.scalpOnly,
-                      },
-                      {
-                        id: 'facialOnly',
-                        label: t.sidebar.step4.exportPresets.facialOnly,
-                      },
-                    ] as const
-                  ).map((preset) => (
+                    {!referenceHeadSummary.isPersistedAnchorsOnly && (
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleReferenceOverlay(!referenceOverlayVisible)
+                          }
+                          className={`text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                            referenceOverlayVisible
+                              ? 'text-[#38bdf8] font-semibold'
+                              : 'text-[#c5cbd6] hover:text-white'
+                          }`}
+                        >
+                          {referenceOverlayVisible
+                            ? t.sidebar.exportStep.overlayHideBtn
+                            : t.sidebar.exportStep.overlayShowBtn}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextOpen = !exportOverlayAdjustOpen;
+                            setExportOverlayAdjustOpen(nextOpen);
+                            if (nextOpen && !referenceOverlayVisible) {
+                              onToggleReferenceOverlay(true);
+                            }
+                          }}
+                          className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {exportOverlayAdjustOpen
+                            ? t.sidebar.exportStep.overlayHideAdjustBtn
+                            : t.sidebar.exportStep.overlayAdjustBtn}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {!referenceHeadSummary.isPersistedAnchorsOnly &&
+                    !targetHeadSummary && (
+                      <button
+                        type="button"
+                        onClick={onUseReferenceAsTarget}
+                        className="self-start text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.useReferenceAsTargetBtn}
+                      </button>
+                    )}
+
+                  {exportOverlayAdjustOpen &&
+                    !referenceHeadSummary.isPersistedAnchorsOnly && (
+                      <div className="flex flex-col gap-2.5 p-3 rounded-xl bg-[#13151a] border border-white/8">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] leading-snug text-[#9aa1ae]">
+                            {t.sidebar.exportStep.overlayHint}
+                          </span>
+                          {!isReferenceAdjustmentDefault && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onCommitReferenceOverlayAdjustment(
+                                  createDefaultReferenceOverlayAdjustment()
+                                )
+                              }
+                              className="text-[11px] font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              {t.sidebar.exportStep.overlayResetAutoBtn}
+                            </button>
+                          )}
+                        </div>
+
+                        <SliderRow
+                          label={t.sidebar.exportStep.overlayScaleLabel}
+                          value={referenceOverlayAdjustment.scale}
+                          min={0.82}
+                          max={1.22}
+                          step={0.005}
+                          debounceMs={120}
+                          format={(v) => `${v.toFixed(3)}×`}
+                          onLivePreview={(scale) =>
+                            onPreviewReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              scale,
+                            })
+                          }
+                          onChange={(scale) =>
+                            onCommitReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              scale,
+                            })
+                          }
+                        />
+
+                        <SliderRow
+                          label={t.sidebar.exportStep.overlayOffsetZLabel}
+                          value={referenceOverlayAdjustment.offsetZMm}
+                          min={-35}
+                          max={35}
+                          step={0.5}
+                          debounceMs={120}
+                          format={(v) =>
+                            `${v >= 0 ? '+' : ''}${v.toFixed(1)} ${t.sidebar.step3.mmSuffix}`
+                          }
+                          onLivePreview={(offsetZMm) =>
+                            onPreviewReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetZMm,
+                            })
+                          }
+                          onChange={(offsetZMm) =>
+                            onCommitReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetZMm,
+                            })
+                          }
+                        />
+
+                        <SliderRow
+                          label={t.sidebar.exportStep.overlayOffsetYLabel}
+                          value={referenceOverlayAdjustment.offsetYMm}
+                          min={-35}
+                          max={35}
+                          step={0.5}
+                          debounceMs={120}
+                          format={(v) =>
+                            `${v >= 0 ? '+' : ''}${v.toFixed(1)} ${t.sidebar.step3.mmSuffix}`
+                          }
+                          onLivePreview={(offsetYMm) =>
+                            onPreviewReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetYMm,
+                            })
+                          }
+                          onChange={(offsetYMm) =>
+                            onCommitReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetYMm,
+                            })
+                          }
+                        />
+
+                        <SliderRow
+                          label={t.sidebar.exportStep.overlayOffsetXLabel}
+                          value={referenceOverlayAdjustment.offsetXMm}
+                          min={-25}
+                          max={25}
+                          step={0.5}
+                          debounceMs={120}
+                          format={(v) =>
+                            `${v >= 0 ? '+' : ''}${v.toFixed(1)} ${t.sidebar.step3.mmSuffix}`
+                          }
+                          onLivePreview={(offsetXMm) =>
+                            onPreviewReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetXMm,
+                            })
+                          }
+                          onChange={(offsetXMm) =>
+                            onCommitReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              offsetXMm,
+                            })
+                          }
+                        />
+
+                        <SliderRow
+                          label={t.sidebar.exportStep.overlayPitchLabel}
+                          value={referenceOverlayAdjustment.pitchDeg}
+                          min={-20}
+                          max={20}
+                          step={0.5}
+                          debounceMs={120}
+                          format={(v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}°`}
+                          onLivePreview={(pitchDeg) =>
+                            onPreviewReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              pitchDeg,
+                            })
+                          }
+                          onChange={(pitchDeg) =>
+                            onCommitReferenceOverlayAdjustment({
+                              ...referenceOverlayAdjustment,
+                              pitchDeg,
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+                </div>
+              ) : (
+                targetHeadSummary &&
+                targetHeadSummary.scalpTriangleCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onUseTargetAsReference}
+                    className="self-start text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {t.sidebar.exportStep.useTargetAsReferenceBtn}
+                  </button>
+                )
+              )}
+            </section>
+
+            {/* FIT TO HEAD: Current model (unfitted) or Load target GLB / Replace / Clear */}
+            <section className="flex flex-col gap-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#9aa1ae]">
+                {t.sidebar.exportStep.fitToHeadLabel}
+              </span>
+
+              <div className="px-3.5 py-2.5 rounded-xl bg-[#1f2229] border border-white/10 flex items-center justify-between gap-2 min-h-[44px]">
+                {activeTargetDisplayName ? (
+                  <>
+                    <span
+                      className="text-[13px] font-medium text-[#e6e8ec] truncate"
+                      title={activeTargetDisplayName}
+                    >
+                      {activeTargetDisplayName}
+                    </span>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={loading || targetFitStatus === 'fitting'}
+                        onClick={() => targetHeadFileInputRef.current?.click()}
+                        className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.replaceBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loading || targetFitStatus === 'fitting'}
+                        onClick={onClearTargetHead}
+                        className="text-xs font-medium text-[#9aa1ae] hover:text-white disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.clearBtn}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[13px] font-medium text-[#c5cbd6] truncate">
+                      {t.sidebar.exportStep.currentModelOption}
+                    </span>
                     <button
-                      key={preset.id}
+                      type="button"
+                      disabled={loading || targetFitStatus === 'fitting'}
+                      onClick={() => targetHeadFileInputRef.current?.click()}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t.sidebar.exportStep.loadTargetGlbBtn}
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Fit Status + Check Fit / Refresh Fit Row */}
+              <div className="flex items-center justify-between gap-2 text-xs min-h-[20px]">
+                {targetFitStatus === 'fitting' && (
+                  <span className="text-[#e08b3e] font-medium truncate">
+                    {t.sidebar.exportStep.fittingProgress}
+                  </span>
+                )}
+
+                {targetFitStatus === 'fitted' && (
+                  <>
+                    <span className="text-[#4ade80] font-medium flex items-center gap-1.5 truncate">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {referenceHeadSummary
+                          ? t.sidebar.exportStep.fittedAnchorsSuccess
+                          : t.sidebar.exportStep.fittedSuccess}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (referenceOverlayVisible) {
+                          onToggleReferenceOverlay(false);
+                        }
+                        onFrameExportFit();
+                        setExportCheckFitOpen((v) => !v);
+                      }}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] flex items-center gap-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <span>{t.sidebar.exportStep.checkFitBtn}</span>
+                      <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </>
+                )}
+
+                {targetFitStatus === 'stale' && (
+                  <>
+                    <span className="text-[#f59e0b] font-medium truncate">
+                      {t.sidebar.exportStep.fitStale}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onRefreshTargetFit}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3 shrink-0" />
+                      <span>{t.sidebar.exportStep.refreshFitBtn}</span>
+                    </button>
+                  </>
+                )}
+
+                {targetFitStatus === 'failed' && (
+                  <>
+                    <span className="text-[#fb7185] font-medium truncate">
+                      {targetFitFailureKind === 'missingReference'
+                        ? t.sidebar.exportStep.fitMissingReferenceTitle
+                        : targetFitFailureKind === 'topologyMismatch'
+                          ? t.sidebar.exportStep.fitTopologyMismatchTitle
+                          : t.sidebar.exportStep.fitFailed}
+                    </span>
+                    <button
                       type="button"
                       onClick={() =>
-                        onChangeExportFilter(createGroomExportFilter(preset.id))
+                        targetFitFailureKind === 'missingReference'
+                          ? referenceHeadFileInputRef.current?.click()
+                          : targetHeadFileInputRef.current?.click()
                       }
-                      className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                        exportFilter.preset === preset.id
-                          ? 'bg-[#f58220] text-[#15171b] font-semibold'
-                          : 'text-[#8e96a4] hover:text-white'
-                      }`}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      {preset.label}
+                      {targetFitFailureKind === 'missingReference'
+                        ? t.sidebar.exportStep.loadReferenceGlbBtn
+                        : t.sidebar.exportStep.replaceBtn}
                     </button>
-                  ))}
-                </div>
+                  </>
+                )}
 
-                <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 px-2.5 py-2 bg-[#111317] rounded-md text-[11px] text-[#c5cbd6]">
-                  {(
-                    [
-                      {
-                        field: 'headHair',
-                        label: t.sidebar.step4.exportGroups.headHair,
-                        swatchClass: 'bg-[#f58524]',
-                        count: stats?.groomStrandCounts.headHair ?? 0,
-                        checked: exportFilter.headHair,
-                      },
-                      {
-                        field: 'mustache',
-                        label: t.sidebar.step4.exportGroups.mustache,
-                        swatchClass: 'bg-[#f24570]',
-                        count: stats?.groomStrandCounts.mustache ?? 0,
-                        checked:
-                          exportFilter.preset === 'scalpOnly'
-                            ? false
-                            : exportFilter.mustache,
-                      },
-                      {
-                        field: 'beard',
-                        label: t.sidebar.step4.exportGroups.beard,
-                        swatchClass: 'bg-[#38d18f]',
-                        count: stats?.groomStrandCounts.beard ?? 0,
-                        checked:
-                          exportFilter.preset === 'scalpOnly'
-                            ? false
-                            : exportFilter.beard,
-                      },
-                      {
-                        field: 'stubble',
-                        label: t.sidebar.step4.exportGroups.stubble,
-                        swatchClass: 'bg-[#38bff5]',
-                        count: stats?.groomStrandCounts.stubble ?? 0,
-                        checked:
-                          exportFilter.preset === 'scalpOnly'
-                            ? false
-                            : exportFilter.stubble,
-                      },
-                      {
-                        field: 'eyebrows',
-                        label: t.sidebar.step4.exportGroups.eyebrows,
-                        swatchClass: 'bg-[#b87af9]',
-                        count: stats?.groomStrandCounts.eyebrows ?? 0,
-                        checked:
-                          exportFilter.preset === 'scalpOnly'
-                            ? false
-                            : exportFilter.eyebrows,
-                      },
-                    ] as const
-                  ).map((item) => (
-                    <label
-                      key={item.field}
-                      className="flex items-center justify-between gap-1 cursor-pointer select-none"
+                {targetFitStatus === 'unfitted' && (
+                  <>
+                    <span className="text-[#d6a266] font-medium truncate">
+                      {t.sidebar.exportStep.unfittedStatus}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onFrameExportFit();
+                        setExportCheckFitOpen((v) => !v);
+                      }}
+                      className="text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] flex items-center gap-0.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <span className="flex items-center gap-1.5 min-w-0">
+                      <span>{t.sidebar.exportStep.checkFitBtn}</span>
+                      <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Inline Check-Fit Camera & Same-Camera Compare Strip */}
+              {exportCheckFitOpen && (
+                <div className="flex flex-col gap-1.5 p-2 rounded-xl bg-[#13151a] border border-white/8">
+                  <div className="grid grid-cols-4 gap-1">
+                    {(
+                      [
+                        {
+                          id: 'front',
+                          label: t.sidebar.exportStep.viewFront,
+                          active: activeCameraViewKey === 'front',
+                        },
+                        {
+                          id: 'side',
+                          label: t.sidebar.exportStep.viewSide,
+                          active:
+                            activeCameraViewKey === 'right' ||
+                            activeCameraViewKey === 'left',
+                        },
+                        {
+                          id: 'back',
+                          label: t.sidebar.exportStep.viewBack,
+                          active: activeCameraViewKey === 'back',
+                        },
+                      ] as const
+                    ).map((view) => (
+                      <button
+                        key={view.id}
+                        type="button"
+                        onClick={() => onSelectExportCameraView(view.id)}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
+                          view.active
+                            ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+                            : 'bg-[#1f2229] text-[#c5cbd6] hover:text-white'
+                        }`}
+                      >
+                        {view.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={onFrameExportFit}
+                      className="py-1.5 px-2 rounded-lg bg-[#1f2229] text-[#c5cbd6] hover:text-white text-[11px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap truncate cursor-pointer"
+                    >
+                      <Focus className="w-3 h-3 shrink-0" />
+                      <span>{t.sidebar.exportStep.frameFit}</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleExportCompareSource(!exportCompareSource)
+                    }
+                    className={`py-1.5 px-2.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer ${
+                      exportCompareSource
+                        ? 'bg-[#f58220] text-[#141518] font-semibold'
+                        : 'bg-[#1f2229] text-[#c5cbd6] hover:text-white'
+                    }`}
+                  >
+                    <Columns2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {exportCompareSource
+                        ? t.sidebar.exportStep.comparingSourceActive
+                        : t.sidebar.exportStep.compareSource}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {/* Recovery & Explicit Unfitted Disclosure */}
+              {stats && matchingExportCurves === 0 && (
+                <div className="p-3 rounded-xl bg-[#271b16] border border-[#f58220]/35 flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-[#f58220]">
+                    {t.sidebar.exportStep.emptySelectionTitle}
+                  </span>
+                  <p className="text-[11px] leading-relaxed text-[#d7dce5]">
+                    {t.sidebar.exportStep.emptySelectionRecovery}
+                  </p>
+                </div>
+              )}
+
+              {targetFitStatus === 'stale' && (
+                <div className="p-3 rounded-xl bg-[#261f14] border border-[#f59e0b]/35 flex flex-col gap-2">
+                  <p className="text-[11px] leading-relaxed text-[#e6e8ec]">
+                    {t.sidebar.exportStep.staleFitRecovery}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onRefreshTargetFit}
+                    className="self-start py-1 px-2.5 rounded-lg bg-[#f58220] hover:bg-[#ff9438] text-[11px] font-semibold text-[#141518] transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {t.sidebar.exportStep.refreshFitBtn}
+                  </button>
+                </div>
+              )}
+
+              {targetFitStatus === 'failed' && (
+                <div className="p-3 rounded-xl bg-[#2a171c] border border-[#fb7185]/35 flex flex-col gap-2">
+                  <p className="text-[11px] leading-relaxed text-[#f3d7dd]">
+                    {targetFitFailureKind === 'missingReference'
+                      ? t.sidebar.exportStep.fitMissingReferenceRecovery
+                      : targetFitFailureKind === 'topologyMismatch'
+                        ? t.sidebar.exportStep.fitTopologyMismatchRecovery
+                        : targetFitFailureKind === 'highResidual'
+                          ? t.sidebar.exportStep.failedHighResidualRecovery
+                          : t.sidebar.exportStep.failedNoScalpRecovery}
+                  </p>
+                  {targetFitFailureKind === 'topologyMismatch' &&
+                    topologyCompatibility &&
+                    !topologyCompatibility.compatible && (
+                      <p className="text-[10px] font-mono tabular-nums text-[#fda4af]">
+                        {topologyCompatibility.message}
+                      </p>
+                    )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {targetFitFailureKind === 'missingReference' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            referenceHeadFileInputRef.current?.click()
+                          }
+                          className="py-1 px-2.5 rounded-lg bg-[#302216] border border-[#c86b1c] text-[11px] font-semibold text-[#f58220] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {t.sidebar.exportStep.loadReferenceGlbBtn}
+                        </button>
+                        {targetHeadSummary &&
+                          targetHeadSummary.scalpTriangleCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={onUseTargetAsReference}
+                              className="py-1 px-2.5 rounded-lg bg-[#1f2229] text-[11px] font-medium text-[#e6e8ec] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              {t.sidebar.exportStep.useTargetAsReferenceBtn}
+                            </button>
+                          )}
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => targetHeadFileInputRef.current?.click()}
+                        className="py-1 px-2.5 rounded-lg bg-[#302216] border border-[#c86b1c] text-[11px] font-semibold text-[#f58220] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {t.sidebar.exportStep.replaceBtn}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onClearTargetHead}
+                      className="py-1 px-2.5 rounded-lg bg-[#1f2229] text-[11px] font-medium text-[#c5cbd6] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {t.sidebar.exportStep.clearBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {targetFitStatus === 'unfitted' && matchingExportCurves > 0 && (
+                <p className="text-[11px] leading-relaxed text-[#9aa1ae]">
+                  {t.sidebar.exportStep.unfittedDetail}
+                </p>
+              )}
+            </section>
+
+            {/* Collapsible Advanced settings */}
+            <section className="pt-3.5 border-t border-white/8 flex flex-col gap-3">
+              <button
+                type="button"
+                aria-expanded={exportAdvancedOpen}
+                onClick={() => setExportAdvancedOpen((v) => !v)}
+                className="flex items-center gap-1.5 text-[13px] font-medium text-[#e6e8ec] hover:text-white transition-colors cursor-pointer self-start"
+              >
+                <ChevronRight
+                  className={`w-3.5 h-3.5 text-[#9aa1ae] transition-transform duration-150 ${
+                    exportAdvancedOpen ? 'rotate-90' : ''
+                  }`}
+                />
+                <span>{t.sidebar.exportStep.advancedSettings}</span>
+              </button>
+
+              {exportAdvancedOpen && (
+                <div className="flex flex-col gap-4 pt-1">
+                  {/* Physical Preview, Guides, Target Mesh & Physical Fiber Diameter */}
+                  <div className="flex flex-col gap-2">
+                    <span className="text-[11px] text-[#9aa1ae]">
+                      {t.sidebar.step4.physicalPreviewLabel}
+                    </span>
+                    <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
+                      <button
+                        type="button"
+                        disabled={!canExportCurves}
+                        onClick={() =>
+                          onToggleExportPreview(!exportPreviewEnabled)
+                        }
+                        className={`flex-1 py-1 px-2 text-center text-[11px] font-medium rounded flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+                          exportPreviewEnabled
+                            ? 'bg-[#f58220] text-[#15171b] font-semibold'
+                            : 'text-[#8e96a4] hover:text-white'
+                        }`}
+                      >
+                        <Eye className="w-3 h-3 shrink-0" />
+                        <span>{t.sidebar.step4.physicalPreviewToggle}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!canExportCurves || !exportPreviewEnabled}
+                        onClick={() =>
+                          onToggleExportPreviewGuides(!exportPreviewShowGuides)
+                        }
+                        className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                          exportPreviewEnabled && exportPreviewShowGuides
+                            ? 'bg-[#2a2f3a] text-white'
+                            : 'text-[#8e96a4] hover:text-white'
+                        }`}
+                      >
+                        {t.sidebar.step4.physicalPreviewGuidesToggle}
+                      </button>
+
+                      {targetHeadSummary && (
+                        <button
+                          type="button"
+                          disabled={!canExportCurves || !exportPreviewEnabled}
+                          onClick={() =>
+                            onToggleExportPreviewTargetHead(
+                              !exportPreviewShowTargetHead
+                            )
+                          }
+                          className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                            exportPreviewEnabled && exportPreviewShowTargetHead
+                              ? 'bg-[#2a2f3a] text-white'
+                              : 'text-[#8e96a4] hover:text-white'
+                          }`}
+                        >
+                          {t.sidebar.step4.targetHeadShowMeshLabel}
+                        </button>
+                      )}
+                    </div>
+
+                    <SliderRow
+                      label={t.sidebar.step4.physicalFiberDiameterLabel}
+                      value={config.geometry.physicalFiberDiameterMm ?? 0.1}
+                      min={0.05}
+                      max={0.18}
+                      step={0.005}
+                      live
+                      format={(v) =>
+                        `${v.toFixed(3)} ${t.sidebar.step3.mmSuffix}`
+                      }
+                      onChange={(val) =>
+                        onUpdateConfig({
+                          ...config,
+                          geometry: {
+                            ...config.geometry,
+                            physicalFiberDiameterMm: val,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+
+                  {/* Target Import Axes & Coordinate System */}
+                  {targetHeadSummary && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[11px] text-[#9aa1ae]">
+                        {t.sidebar.step4.targetImportFrameLabel}
+                      </span>
+                      <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
+                        {(
+                          [
+                            {
+                              id: 'ue5InterchangeXZY',
+                              label:
+                                t.sidebar.step4.targetImportFrameInterchange,
+                            },
+                            {
+                              id: 'ue5XForwardZNegXY',
+                              label: t.sidebar.step4.targetImportFrameXForward,
+                            },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onChangeTargetImportFrame(opt.id)}
+                            className={`flex-1 py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap truncate cursor-pointer ${
+                              targetImportFrame === opt.id
+                                ? 'bg-[#2a2f3a] text-white'
+                                : 'text-[#8e96a4] hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11px] text-[#9aa1ae]">
+                      {t.sidebar.step4.exportCoordLabel}
+                    </span>
+                    <div className="grid grid-cols-1 gap-1 p-1 bg-[#111317] rounded-md">
+                      {exportSpaces.map((sp) => (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => onChangeExportSpace(sp.id)}
+                          className={`py-1.5 px-2.5 text-left text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                            exportSpace === sp.id
+                              ? 'bg-[#2a2f3a] text-white'
+                              : 'text-[#8e96a4] hover:text-white'
+                          }`}
+                        >
+                          {sp.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* UE5 Shared Export Transform (Scale & Offset XYZ cm) */}
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#9aa1ae]">
+                        {t.sidebar.step4.exportTransformTitle}
+                      </span>
+                      {!isExportTransformDefault && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeExportTransform(
+                              createDefaultGroomExportTransform()
+                            )
+                          }
+                          className="text-[11px] text-[#e08b3e] hover:text-[#ff9c44] transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {t.sidebar.step4.exportTransformResetBtn}
+                        </button>
+                      )}
+                    </div>
+                    <SliderRow
+                      label={t.sidebar.step4.exportScaleLabel}
+                      value={exportTransform.scale}
+                      min={0.5}
+                      max={2.0}
+                      step={0.01}
+                      live
+                      format={(v) => `${v.toFixed(2)}×`}
+                      onChange={(scale) =>
+                        onChangeExportTransform({
+                          ...exportTransform,
+                          scale,
+                        })
+                      }
+                    />
+                    <SliderRow
+                      label={t.sidebar.step4.exportOffsetXLabel}
+                      value={exportTransform.offsetXCm}
+                      min={-50}
+                      max={50}
+                      step={0.25}
+                      live
+                      format={(v) => `${v.toFixed(2)} cm`}
+                      onChange={(offsetXCm) =>
+                        onChangeExportTransform({
+                          ...exportTransform,
+                          offsetXCm,
+                        })
+                      }
+                    />
+                    <SliderRow
+                      label={t.sidebar.step4.exportOffsetYLabel}
+                      value={exportTransform.offsetYCm}
+                      min={-50}
+                      max={50}
+                      step={0.25}
+                      live
+                      format={(v) => `${v.toFixed(2)} cm`}
+                      onChange={(offsetYCm) =>
+                        onChangeExportTransform({
+                          ...exportTransform,
+                          offsetYCm,
+                        })
+                      }
+                    />
+                    <SliderRow
+                      label={t.sidebar.step4.exportOffsetZLabel}
+                      value={exportTransform.offsetZCm}
+                      min={-50}
+                      max={50}
+                      step={0.25}
+                      live
+                      format={(v) => `${v.toFixed(2)} cm`}
+                      onChange={(offsetZCm) =>
+                        onChangeExportTransform({
+                          ...exportTransform,
+                          offsetZCm,
+                        })
+                      }
+                    />
+                  </div>
+
+                  {/* Fine-Grained Groom Group Breakdown */}
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#9aa1ae]">
+                        {t.sidebar.step4.exportFilterLabel}
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-[#c5cbd6]">
+                        {stats
+                          ? `${formatNumber(matchingExportCurves)} ${t.sidebar.step4.exportCurvesCountSuffix}`
+                          : '—'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 px-2.5 py-2 bg-[#111317] rounded-md text-[11px] text-[#c5cbd6]">
+                      {(
+                        [
+                          {
+                            field: 'headHair',
+                            label: t.sidebar.step4.exportGroups.headHair,
+                            swatchClass: 'bg-[#f58524]',
+                            count: stats?.groomStrandCounts.headHair ?? 0,
+                            checked: exportFilter.headHair,
+                          },
+                          {
+                            field: 'mustache',
+                            label: t.sidebar.step4.exportGroups.mustache,
+                            swatchClass: 'bg-[#f24570]',
+                            count: stats?.groomStrandCounts.mustache ?? 0,
+                            checked:
+                              exportFilter.preset === 'scalpOnly'
+                                ? false
+                                : exportFilter.mustache,
+                          },
+                          {
+                            field: 'beard',
+                            label: t.sidebar.step4.exportGroups.beard,
+                            swatchClass: 'bg-[#38d18f]',
+                            count: stats?.groomStrandCounts.beard ?? 0,
+                            checked:
+                              exportFilter.preset === 'scalpOnly'
+                                ? false
+                                : exportFilter.beard,
+                          },
+                          {
+                            field: 'stubble',
+                            label: t.sidebar.step4.exportGroups.stubble,
+                            swatchClass: 'bg-[#38bff5]',
+                            count: stats?.groomStrandCounts.stubble ?? 0,
+                            checked:
+                              exportFilter.preset === 'scalpOnly'
+                                ? false
+                                : exportFilter.stubble,
+                          },
+                          {
+                            field: 'eyebrows',
+                            label: t.sidebar.step4.exportGroups.eyebrows,
+                            swatchClass: 'bg-[#b87af9]',
+                            count: stats?.groomStrandCounts.eyebrows ?? 0,
+                            checked:
+                              exportFilter.preset === 'scalpOnly'
+                                ? false
+                                : exportFilter.eyebrows,
+                          },
+                        ] as const
+                      ).map((item) => (
+                        <label
+                          key={item.field}
+                          className="flex items-center justify-between gap-1 cursor-pointer select-none"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={item.checked}
+                              onChange={(e) =>
+                                handleToggleExportGroup(
+                                  item.field,
+                                  e.target.checked
+                                )
+                              }
+                              className="accent-[#f58220]"
+                            />
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${item.swatchClass}`}
+                            />
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          {stats && (
+                            <span className="text-[10px] font-mono tabular-nums text-[#7c8494]">
+                              {formatNumber(item.count)}
+                            </span>
+                          )}
+                        </label>
+                      ))}
+
+                      <label className="flex items-center gap-1.5 cursor-pointer select-none">
                         <input
                           type="checkbox"
-                          checked={item.checked}
+                          checked={
+                            exportFilter.preset === 'scalpOnly'
+                              ? false
+                              : exportFilter.includeMannequin
+                          }
                           onChange={(e) =>
                             handleToggleExportGroup(
-                              item.field,
+                              'includeMannequin',
                               e.target.checked
                             )
                           }
                           className="accent-[#f58220]"
                         />
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${item.swatchClass}`}
-                        />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      {stats && (
-                        <span className="text-[10px] font-mono text-[#7c8494]">
-                          {formatNumber(item.count)}
+                        <span className="truncate">
+                          {t.sidebar.step4.exportGroups.mannequinGlb}
                         </span>
-                      )}
-                    </label>
-                  ))}
-
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={
-                        exportFilter.preset === 'scalpOnly'
-                          ? false
-                          : exportFilter.includeMannequin
-                      }
-                      onChange={(e) =>
-                        handleToggleExportGroup(
-                          'includeMannequin',
-                          e.target.checked
-                        )
-                      }
-                      className="accent-[#f58220]"
-                    />
-                    <span className="truncate">
-                      {t.sidebar.step4.exportGroups.mannequinGlb}
-                    </span>
-                  </label>
-                </div>
-
-                {stats && matchingExportCurves === 0 && (
-                  <span className="text-[10px] text-[#f58220]">
-                    {t.sidebar.step4.exportFilterEmptyHint}
-                  </span>
-                )}
-              </div>
-
-              {/* Separate Lightweight MetaHuman Target Head (.GLB) Loader */}
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] text-[#9aa1ae]">
-                  {t.sidebar.step4.targetHeadLabel}
-                </span>
-
-                <input
-                  ref={targetHeadFileInputRef}
-                  type="file"
-                  accept=".glb,.gltf"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      onUploadTargetHeadFile(file);
-                    }
-                    e.target.value = '';
-                  }}
-                />
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => targetHeadFileInputRef.current?.click()}
-                    className="flex-1 py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-[11px] font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <Upload className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {targetHeadSummary
-                        ? t.sidebar.step4.targetHeadReplaceBtn
-                        : t.sidebar.step4.targetHeadUploadBtn}
-                    </span>
-                  </button>
-
-                  {targetHeadSummary && (
-                    <button
-                      type="button"
-                      onClick={onClearTargetHead}
-                      className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#2a2f3a] text-[11px] font-medium text-[#c5cbd6] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <X className="w-3 h-3 shrink-0" />
-                      {t.sidebar.step4.targetHeadClearBtn}
-                    </button>
-                  )}
-                </div>
-
-                {targetHeadSummary && (
-                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-[#9aa1ae]">
-                    <span className="text-[#e6e8ec] truncate max-w-[140px]">
-                      {targetHeadSummary.name}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{targetHeadSummary.detectedUnit}</span>
-                    {physicalExportMetrics?.hasTargetHeadFit && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {formatNumber(
-                            physicalExportMetrics.fittedTargetRoots
-                          )}
-                          /
-                          {formatNumber(
-                            physicalExportMetrics.totalTargetScalpRoots
-                          )}{' '}
-                          {t.sidebar.step4.targetHeadFittedSuffix}
-                        </span>
-                      </>
-                    )}
+                      </label>
+                    </div>
                   </div>
-                )}
-              </div>
 
-              {/* Physical Export Preview & True Exported Fiber Metrics */}
-              <div className="flex flex-col gap-1.5">
-                <span className="text-[11px] text-[#9aa1ae]">
-                  {t.sidebar.step4.physicalPreviewLabel}
-                </span>
+                  {/* Groom Stats, Target Fit Residuals & UE5 Bounds */}
+                  <div className="flex flex-col gap-1 text-[11px] font-mono tabular-nums text-[#9aa1ae]">
+                    {physicalExportMetrics &&
+                      physicalExportMetrics.visibleRenderCount > 0 && (
+                        <>
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span>
+                              {t.sidebar.step4.physicalVisibleLabel}:{' '}
+                              <span className="text-[#e6e8ec]">
+                                {formatNumber(
+                                  physicalExportMetrics.visibleRenderCount
+                                )}
+                              </span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {formatNumber(
+                                physicalExportMetrics.longStrandCount
+                              )}{' '}
+                              {t.sidebar.step4.physicalLongSuffix}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {formatNumber(
+                                physicalExportMetrics.shortCoverageCount
+                              )}{' '}
+                              {t.sidebar.step4.physicalShortSuffix}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {formatNumber(
+                                physicalExportMetrics.separateGuideCount
+                              )}{' '}
+                              {t.sidebar.step4.exportGuidesCountSuffix}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span>
+                              {t.sidebar.step4.physicalRootDiameterLabel}:{' '}
+                              <span className="text-[#e6e8ec]">
+                                {t.sidebar.step4.physicalMedianPrefix}{' '}
+                                {physicalExportMetrics.medianRootDiameterMm.toFixed(
+                                  3
+                                )}{' '}
+                                {t.sidebar.step3.mmSuffix}
+                              </span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {physicalExportMetrics.minRootDiameterMm.toFixed(
+                                2
+                              )}
+                              –
+                              {physicalExportMetrics.maxRootDiameterMm.toFixed(
+                                2
+                              )}{' '}
+                              {t.sidebar.step3.mmSuffix}
+                            </span>
+                          </div>
+                        </>
+                      )}
 
-                <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
-                  <button
-                    type="button"
-                    disabled={!canExportCurves}
-                    onClick={() =>
-                      onToggleExportPreview(!exportPreviewEnabled)
-                    }
-                    className={`flex-1 py-1 px-2 text-center text-[11px] font-medium rounded flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
-                      exportPreviewEnabled
-                        ? 'bg-[#f58220] text-[#15171b] font-semibold'
-                        : 'text-[#8e96a4] hover:text-white'
-                    }`}
-                  >
-                    <Eye className="w-3 h-3 shrink-0" />
-                    <span>{t.sidebar.step4.physicalPreviewToggle}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={!canExportCurves || !exportPreviewEnabled}
-                    onClick={() =>
-                      onToggleExportPreviewGuides(!exportPreviewShowGuides)
-                    }
-                    className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
-                      exportPreviewEnabled && exportPreviewShowGuides
-                        ? 'bg-[#2a2f3a] text-white'
-                        : 'text-[#8e96a4] hover:text-white'
-                    }`}
-                  >
-                    {t.sidebar.step4.physicalPreviewGuidesToggle}
-                  </button>
-
-                  {targetHeadSummary && (
-                    <button
-                      type="button"
-                      disabled={!canExportCurves || !exportPreviewEnabled}
-                      onClick={() =>
-                        onToggleExportPreviewTargetHead(
-                          !exportPreviewShowTargetHead
-                        )
-                      }
-                      className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
-                        exportPreviewEnabled && exportPreviewShowTargetHead
-                          ? 'bg-[#2a2f3a] text-white'
-                          : 'text-[#8e96a4] hover:text-white'
-                      }`}
-                    >
-                      {t.sidebar.step4.targetHeadShowMeshLabel}
-                    </button>
-                  )}
-                </div>
-
-                {physicalExportMetrics &&
-                  physicalExportMetrics.visibleRenderCount > 0 && (
-                    <div className="flex flex-col gap-0.5 text-[11px] font-mono tabular-nums text-[#9aa1ae]">
+                    {targetHeadSummary && (
                       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                        <span>
-                          {t.sidebar.step4.physicalVisibleLabel}:{' '}
-                          <span className="text-[#e6e8ec]">
-                            {formatNumber(
-                              physicalExportMetrics.visibleRenderCount
-                            )}
-                          </span>
+                        <span className="text-[#e6e8ec] truncate max-w-[140px]">
+                          {targetHeadSummary.name}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span>
-                          {formatNumber(physicalExportMetrics.longStrandCount)}{' '}
-                          {t.sidebar.step4.physicalLongSuffix}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {formatNumber(
-                            physicalExportMetrics.shortCoverageCount
-                          )}{' '}
-                          {t.sidebar.step4.physicalShortSuffix}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {formatNumber(
-                            physicalExportMetrics.separateGuideCount
-                          )}{' '}
-                          {t.sidebar.step4.exportGuidesCountSuffix}
-                        </span>
+                        <span>{targetHeadSummary.detectedUnit}</span>
+                        {physicalExportMetrics?.hasTargetHeadFit && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {formatNumber(
+                                physicalExportMetrics.fittedTargetRoots
+                              )}
+                              /
+                              {formatNumber(
+                                physicalExportMetrics.totalTargetScalpRoots
+                              )}{' '}
+                              {t.sidebar.step4.targetHeadFittedSuffix}
+                            </span>
+                          </>
+                        )}
                       </div>
+                    )}
+
+                    {physicalExportMetrics?.targetResiduals && (
                       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                         <span>
-                          {t.sidebar.step4.physicalRootDiameterLabel}:{' '}
+                          {t.sidebar.step4.targetHeadResidualP95}{' '}
                           <span className="text-[#e6e8ec]">
-                            {physicalExportMetrics.minRootDiameterMm.toFixed(2)}
-                            –
-                            {physicalExportMetrics.maxRootDiameterMm.toFixed(2)}{' '}
+                            {physicalExportMetrics.targetResiduals.p95AbsMm.toFixed(
+                              2
+                            )}{' '}
                             {t.sidebar.step3.mmSuffix}
                           </span>
                         </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {t.sidebar.step4.targetHeadResidualMax}{' '}
+                          <span className="text-[#e6e8ec]">
+                            {physicalExportMetrics.targetResiduals.maxAbsMm.toFixed(
+                              2
+                            )}{' '}
+                            {t.sidebar.step3.mmSuffix}
+                          </span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {t.sidebar.step4.targetHeadResidualOver2Mm}:{' '}
+                          <span className="text-[#e6e8ec]">
+                            {formatNumber(
+                              physicalExportMetrics.targetResiduals
+                                .insideOver2MmCount
+                            )}{' '}
+                            {t.sidebar.step4.targetHeadResidualIn} /{' '}
+                            {formatNumber(
+                              physicalExportMetrics.targetResiduals
+                                .outsideOver2MmCount
+                            )}{' '}
+                            {t.sidebar.step4.targetHeadResidualOut}
+                          </span>
+                        </span>
                       </div>
+                    )}
+
+                    {exportBoundsCm && (
+                      <div className="flex flex-col gap-0.5 pt-1">
+                        <span className="text-[#8e96a4]">
+                          {t.sidebar.step4.exportBoundsTitle}
+                        </span>
+                        <span>
+                          X {exportBoundsCm.minX.toFixed(1)}..
+                          {exportBoundsCm.maxX.toFixed(1)} · Y{' '}
+                          {exportBoundsCm.minY.toFixed(1)}..
+                          {exportBoundsCm.maxY.toFixed(1)} · Z{' '}
+                          {exportBoundsCm.minZ.toFixed(1)}..
+                          {exportBoundsCm.maxZ.toFixed(1)} cm
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Project & LOD0 Anchors Persistence */}
+                  <div className="flex flex-col gap-2">
+                    <span className="text-[11px] text-[#9aa1ae]">
+                      {t.sidebar.exportStep.projectSectionLabel}
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!stats}
+                        onClick={onSaveProjectJson}
+                        className="py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.sidebar.exportStep.saveProjectBtn}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          projectJsonFileInputRef.current?.click()
+                        }
+                        className="py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.sidebar.exportStep.loadProjectBtn}</span>
+                      </button>
                     </div>
-                  )}
-              </div>
+                    <span className="text-[11px] text-[#7c8494]">
+                      {t.sidebar.exportStep.projectAutoSavedHint}
+                    </span>
+                  </div>
 
-              <button
-                type="button"
-                disabled={!canExportCurves}
-                onClick={onExportAlembic}
-                title={t.sidebar.step4.exportAbcTitle}
-                className="py-2.5 px-3 rounded-lg bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 text-xs font-semibold text-[#15171b] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                {t.sidebar.step4.exportAbcBtn}
-              </button>
+                  {/* Other Formats, SDK Config & Technical Details */}
+                  <div className="flex flex-col gap-2">
+                    <span className="text-[11px] text-[#9aa1ae]">
+                      {t.sidebar.exportStep.otherFormatsLabel}
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!canExportCurves}
+                        onClick={onExportBlenderOBJ}
+                        title={t.sidebar.step4.exportObjTitle}
+                        className="py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.sidebar.step4.exportObjBtn}</span>
+                      </button>
 
-              <button
-                type="button"
-                disabled={!canExportCurves}
-                onClick={onExportMetaHumanBundle}
-                className="py-2 px-3 rounded-lg bg-[#26221e] border border-[#f58220]/50 hover:border-[#f58220] disabled:opacity-40 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <FileCode2 className="w-3.5 h-3.5 text-[#f58220]" />
-                {t.sidebar.step4.exportBundleBtn}
-              </button>
+                      <button
+                        type="button"
+                        disabled={!canExportGlb}
+                        onClick={onExportGLB}
+                        title={t.sidebar.step4.exportGlbTitle}
+                        className="py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.sidebar.step4.exportGlbBtn}</span>
+                      </button>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!canExportCurves}
-                  onClick={onExportBlenderOBJ}
-                  title={t.sidebar.step4.exportObjTitle}
-                  className="py-2 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {t.sidebar.step4.exportObjBtn}
-                </button>
+                      <button
+                        type="button"
+                        disabled={!canExportCurves}
+                        onClick={onExportCurvesJSON}
+                        className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] disabled:opacity-40 text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <FileJson className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.sidebar.step4.exportJsonBtn}</span>
+                      </button>
 
-                <button
-                  type="button"
-                  disabled={!canExportGlb}
-                  onClick={onExportGLB}
-                  title={t.sidebar.step4.exportGlbTitle}
-                  className="py-2 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {t.sidebar.step4.exportGlbBtn}
-                </button>
-              </div>
+                      <button
+                        type="button"
+                        onClick={handleCopySdkConfig}
+                        className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap truncate cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {copiedSdk
+                            ? t.sidebar.step4.copiedBtn
+                            : t.sidebar.step4.sdkConfigBtn}
+                        </span>
+                      </button>
+                    </div>
 
-              <button
-                type="button"
-                disabled={!canExportCurves}
-                onClick={onExportCurvesJSON}
-                className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#262a33] disabled:opacity-40 text-xs font-medium text-[#c5cbd6] hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <FileJson className="w-3.5 h-3.5" />
-                {t.sidebar.step4.exportJsonBtn}
-              </button>
+                    <p className="text-[11px] leading-relaxed text-[#7c8494]">
+                      {t.sidebar.step4.scriptNotePart1}{' '}
+                      <span className="font-mono text-[#9aa1ae]">
+                        import_{scriptBaseSlug}_to_metahuman.py
+                      </span>{' '}
+                      {t.sidebar.step4.scriptNotePart2}
+                      <span className="font-mono text-[#9aa1ae]">Curves</span>
+                      {t.sidebar.step4.scriptNotePart3}{' '}
+                      <span className="font-mono text-[#9aa1ae]">
+                        groom_root_uv
+                      </span>{' '}
+                      {t.sidebar.step4.scriptNotePart4}{' '}
+                      {t.sidebar.step4.scriptNotePart5}
+                    </p>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectStep('simulation')}
+                      className="pt-1 text-xs font-medium text-[#e08b3e] hover:text-[#ff9c44] transition-colors self-start whitespace-nowrap cursor-pointer"
+                    >
+                      {t.sidebar.exportStep.openPhysicsLink}
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
-          </>
+          </div>
         )}
       </div>
 
-      {/* Wizard Step Navigation Footer */}
-      <div className="p-3.5 border-t border-white/10 bg-[#15171b] flex items-center justify-between gap-2">
-        {prevStep ? (
+      {/* Sticky Footer: Dedicated Export CTA on Step 4 ("Export"), Wizard Nav on Other Steps */}
+      {wizardStep === 'export' ? (
+        <div className="p-4 border-t border-white/10 bg-[#15171b] flex flex-col gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => onSelectStep(prevStep)}
-            className="px-3 py-1.5 rounded-md bg-[#232730] hover:bg-[#2d323d] text-xs font-medium text-[#e6e8ec] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            disabled={isExportDownloadBlocked}
+            onClick={
+              exportDestination === 'unreal'
+                ? onExportAlembic
+                : onExportMetaHumanBundle
+            }
+            className="w-full py-3 px-4 rounded-xl bg-[#f58220] hover:bg-[#ff9233] disabled:opacity-40 disabled:pointer-events-none text-sm font-bold text-[#141518] flex items-center justify-center transition-colors whitespace-nowrap truncate cursor-pointer"
           >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            {t.sidebar.footer.back}
+            {exportDestination === 'unreal'
+              ? isUnfittedExport
+                ? t.sidebar.exportStep.downloadUnrealUnfittedBtn
+                : t.sidebar.exportStep.downloadUnrealBtn
+              : isUnfittedExport
+                ? t.sidebar.exportStep.downloadBlenderUnfittedBtn
+                : t.sidebar.exportStep.downloadBlenderBtn}
           </button>
-        ) : (
-          <div />
-        )}
+          <p className="text-xs leading-relaxed text-[#9aa1ae]">
+            {exportDestination === 'unreal'
+              ? t.sidebar.exportStep.unrealNextStep
+              : t.sidebar.exportStep.blenderNextStep}
+          </p>
+        </div>
+      ) : (
+        <div className="p-3.5 border-t border-white/10 bg-[#15171b] flex items-center justify-between gap-2 shrink-0">
+          {prevStep ? (
+            <button
+              type="button"
+              onClick={() => onSelectStep(prevStep)}
+              className="px-3 py-1.5 rounded-md bg-[#232730] hover:bg-[#2d323d] text-xs font-medium text-[#e6e8ec] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              {t.sidebar.footer.back}
+            </button>
+          ) : (
+            <div />
+          )}
 
-        {nextStep ? (
-          <button
-            type="button"
-            disabled={!stats}
-            onClick={() => onSelectStep(nextStep)}
-            className="px-3.5 py-1.5 rounded-md bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 disabled:pointer-events-none text-xs font-semibold text-[#15171b] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            {t.sidebar.footer.next}
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={!canExportCurves}
-            onClick={onExportMetaHumanBundle}
-            className="px-3.5 py-1.5 rounded-md bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 text-xs font-semibold text-[#15171b] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FileCode2 className="w-3.5 h-3.5" />
-            {t.sidebar.footer.exportMetaHuman}
-          </button>
-        )}
-      </div>
+          {nextStep ? (
+            <button
+              type="button"
+              disabled={!stats}
+              onClick={() => onSelectStep(nextStep)}
+              className="px-3.5 py-1.5 rounded-md bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 disabled:pointer-events-none text-xs font-semibold text-[#15171b] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {t.sidebar.footer.next}
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!stats}
+              onClick={() => onSelectStep('export')}
+              className="px-3.5 py-1.5 rounded-md bg-[#f58220] hover:bg-[#ff9438] disabled:opacity-40 text-xs font-semibold text-[#15171b] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {t.sidebar.exportStep.backToExportBtn}
+            </button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

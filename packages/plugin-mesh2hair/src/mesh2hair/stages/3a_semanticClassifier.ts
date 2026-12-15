@@ -128,7 +128,11 @@ export function analyzeHairSemantics(
         skinKeyB += s.cb * kw;
         skinKeyW += kw;
       }
-    } else if (s.greenScore < 0.045 && s.yNorm > 0.6) {
+    } else if (
+      s.greenScore < 0.045 &&
+      (s.accessoryScore ?? 0) < 0.14 &&
+      s.yNorm > 0.6
+    ) {
       const spill = s.greenSpill ?? 0;
       const isCleanMelanin =
         !chromaActive ||

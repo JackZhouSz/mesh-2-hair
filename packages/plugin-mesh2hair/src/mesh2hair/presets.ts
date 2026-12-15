@@ -51,6 +51,8 @@ export function createDefaultPipelineConfig(): Mesh2HairPipelineConfig {
       useChromaKey: true,
       chromaThreshold: 0.14,
       chromaSpillSuppression: 0.92,
+      useAccessoryKey: true,
+      accessoryThreshold: 0.16,
       manualTriangleOverrides: null,
       manualOverrideVersion: 0,
     },
@@ -99,6 +101,7 @@ export function createDefaultPipelineConfig(): Mesh2HairPipelineConfig {
       geometryType: 'vLocks',
       strandWidth: 0.0165,
       facialStrandWidth: 0.0042,
+      physicalFiberDiameterMm: 0.1,
       tipTaperPower: 0.68,
     },
     shader: {

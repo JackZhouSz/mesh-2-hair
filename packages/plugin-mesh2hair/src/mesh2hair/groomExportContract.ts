@@ -9,20 +9,32 @@ import {
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
 import {
   type FittedTargetGroom,
+  type TargetFitResidualReport,
   type TargetHeadSurface,
+  evaluateFullHeadRootResiduals,
   fitStrandCloudToTargetHead,
+  transferAnchoredStrandsToTargetHead,
 } from './targetFitting';
 import type {
   GroomCoordinateSpace,
   GroomExportBoundsCm,
   GroomExportFilter,
   GroomExportTransform,
+  ReferenceRootAnchorSet,
   SegmentedHairVolume,
+  TargetImportFrame,
   TracedStrandCloud,
 } from './types';
 
+/** Default Target `.GLB` import frame matching UE 5.8 Interchange GLB importer `(x, y, z) -> (x, z, y)` */
+export const DEFAULT_TARGET_IMPORT_FRAME: TargetImportFrame =
+  'ue5InterchangeXZY';
+
 /** Minimum physical fiber diameter safety floor in centimeters (`0.004 cm = 0.04 mm = 40 µm`) */
 export const MIN_PHYSICAL_GROOM_WIDTH_CM = 0.004;
+
+/** Default explicit terminal scalp hair root diameter in millimeters (`0.10 mm = 100 µm = 0.010 cm`) */
+export const DEFAULT_PHYSICAL_FIBER_DIAMETER_MM = 0.1;
 
 export interface UnifiedGroomCurveSet {
   curveCount: number;
@@ -64,17 +76,26 @@ export interface GroomPhysicalExportMetrics {
   shortMedianLengthMm: number;
   /** Median length of long render curves (`>= 2.0 cm`) in centimeters */
   longMedianLengthCm: number;
-  /** Physical root fiber diameter range across exported visible curves in millimeters (`mm`) */
+  /** Configured explicit base physical fiber diameter in millimeters (`mm`) */
+  physicalFiberDiameterMm: number;
+  /** Physical root fiber diameter range & median across exported visible curves in millimeters (`mm`) */
   minRootDiameterMm: number;
+  medianRootDiameterMm: number;
   maxRootDiameterMm: number;
   hasTargetHeadFit: boolean;
+  /** Transfer mechanism used when fitting to Target `.GLB` (`lod0Barycentric` when reference anchors are active) */
+  transferMode?: 'lod0Barycentric' | 'heuristic' | 'unfitted';
+  referenceHeadName?: string;
   fittedTargetRoots: number;
   totalTargetScalpRoots: number;
+  /** Independent Full-Head BVH signed & unsigned root-to-skin distance residuals (in mm) across exported visible curves */
+  targetResiduals: TargetFitResidualReport | null;
 }
 
 export interface UnifiedGroomExportPayload {
   exportedGroupIds: number[];
   exportTransform: GroomExportTransform;
+  targetImportFrame: TargetImportFrame;
   pivotZCm: number;
   tipTaperPower: number;
   guides: UnifiedGroomCurveSet;
@@ -87,10 +108,15 @@ export interface UnifiedGroomExportPayload {
 export interface UnifiedGroomExportOptions {
   volume?: SegmentedHairVolume | null;
   targetHead?: TargetHeadSurface | null;
+  /** Baked Reference `LOD0` triangle + barycentric root anchors (`metahuman-head.glb` -> compatible MetaHuman transfer) */
+  referenceAnchors?: ReferenceRootAnchorSet | null;
+  targetImportFrame?: TargetImportFrame;
   allowedGroups?: GroomExportFilter | readonly number[] | null;
   exportTransform?: Partial<GroomExportTransform> | null;
   baseStrandWidth?: number;
   facialStrandWidth?: number;
+  /** Explicit physical root fiber diameter in millimeters (`mm`, default `0.10 mm`), shared across Physical Preview, Direct `.ABC`, and Blender Bundle */
+  physicalFiberDiameterMm?: number;
   tipTaperPower?: number;
   maxTargetSnapDistanceCm?: number;
 }
@@ -197,8 +223,20 @@ export function buildUnifiedGroomExportPayload(
   const allowedSet = resolveExportAllowedGroupIds(options.allowedGroups);
   const exportedGroupIds = resolveExportGroupIdList(options.allowedGroups);
   const cleanTransform = sanitizeGroomExportTransform(options.exportTransform);
-  const baseStrandWidth = options.baseStrandWidth ?? 0.0165;
   const facialStrandWidth = options.facialStrandWidth ?? 0.0042;
+  const physicalFiberDiameterMm = Number.isFinite(
+    options.physicalFiberDiameterMm
+  )
+    ? Math.max(
+        MIN_PHYSICAL_GROOM_WIDTH_CM * 10,
+        Math.min(0.6, options.physicalFiberDiameterMm as number)
+      )
+    : DEFAULT_PHYSICAL_FIBER_DIAMETER_MM;
+  const basePhysicalDiameterCm = physicalFiberDiameterMm * 0.1;
+  const facialCaliberScale = Math.max(
+    0.35,
+    Math.min(3.0, facialStrandWidth / 0.0042)
+  );
   const tipTaperPower = options.tipTaperPower ?? 0.68;
 
   const { renderIndices, guideIndices } = selectUnifiedRenderAndGuideIndices(
@@ -212,11 +250,20 @@ export function buildUnifiedGroomExportPayload(
   }
 
   const targetHead = options.targetHead ?? null;
+  const referenceAnchors = options.referenceAnchors ?? null;
+  const targetImportFrame: TargetImportFrame =
+    options.targetImportFrame ?? DEFAULT_TARGET_IMPORT_FRAME;
   const fittedTarget = targetHead
-    ? fitStrandCloudToTargetHead(cloud, options.volume, targetHead, {
-        exportTransform: cleanTransform,
-        maxSnapDistanceCm: options.maxTargetSnapDistanceCm,
-      })
+    ? referenceAnchors
+      ? transferAnchoredStrandsToTargetHead(cloud, referenceAnchors, targetHead, {
+          exportTransform: cleanTransform,
+          targetImportFrame,
+        })
+      : fitStrandCloudToTargetHead(cloud, options.volume, targetHead, {
+          exportTransform: cleanTransform,
+          maxSnapDistanceCm: options.maxTargetSnapDistanceCm,
+          targetImportFrame,
+        })
     : null;
 
   const xf = createCoordinateTransformer(
@@ -225,9 +272,7 @@ export function buildUnifiedGroomExportPayload(
     cleanTransform
   );
 
-  const lengthScaleToCm = fittedTarget
-    ? fittedTarget.lengthScaleToCm
-    : xf.lengthScale;
+  // Intrinsic biological fiber caliber in cm (explicitly controlled by physicalFiberDiameterMm & user exportTransform.scale, decoupled from stylized V-Lock card width)
   const cmToPreview = fittedTarget
     ? fittedTarget.cmToNative
     : 1 / Math.max(1e-4, xf.baseCmPerNormalizedUnit);
@@ -289,14 +334,14 @@ export function buildUnifiedGroomExportPayload(
         uv[c * 2 + 1] = rv;
       }
 
-      const groupBaseWidth = gid === 0 ? baseStrandWidth : facialStrandWidth;
+      const domainCaliberScale = gid === 0 ? 1.0 : facialCaliberScale;
       const rWidthCm = Math.max(
         MIN_PHYSICAL_GROOM_WIDTH_CM,
-        groupBaseWidth *
-          0.08 *
+        basePhysicalDiameterCm *
+          domainCaliberScale *
           strandWidthMult *
           getGroomGroupWidthScale(gid) *
-          lengthScaleToCm
+          cleanTransform.scale
       );
       rootWidthCm[c] = rWidthCm;
 
@@ -315,6 +360,7 @@ export function buildUnifiedGroomExportPayload(
 
         if (fittedTarget) {
           // Native glTF / Three.js Y-up coordinates (+X char-left, +Y up, +Z char-forward)
+          // Viewport preview ALWAYS stays in untouched native Three.js GLB coordinates.
           const gx = fittedTarget.nativePositions[srcIdx];
           const gy = fittedTarget.nativePositions[srcIdx + 1];
           const gz = fittedTarget.nativePositions[srcIdx + 2];
@@ -322,11 +368,18 @@ export function buildUnifiedGroomExportPayload(
           prevY = gy;
           prevZ = gz;
 
-          // Exact glTF <-> UE5 Z-up cm mapping (+X Forward = +gz*toCm, +Y Right = -gx*toCm, +Z Up = +gy*toCm)
           const toCm = fittedTarget.nativeToCm;
-          ueX = gz * toCm;
-          ueY = -gx * toCm;
-          ueZ = gy * toCm;
+          if (targetImportFrame === 'ue5XForwardZNegXY') {
+            // X-Forward / MetaHuman skeletal rig: glTF (x, y, z) -> UE5 (z, -x, y) * toCm
+            ueX = gz * toCm;
+            ueY = -gx * toCm;
+            ueZ = gy * toCm;
+          } else {
+            // UE 5.8 Interchange GLB importer (default): glTF (x, y, z) -> UE5 (x, z, y) * toCm
+            ueX = gx * toCm;
+            ueY = gz * toCm;
+            ueZ = gy * toCm;
+          }
         } else {
           const rx = cloud.positions[srcIdx];
           const ry = cloud.positions[srcIdx + 1];
@@ -396,11 +449,13 @@ export function buildUnifiedGroomExportPayload(
 
   let minRootDiamMm = Infinity;
   let maxRootDiamMm = -Infinity;
+  const rootDiametersMm: number[] = [];
   const shortLengthsMm: number[] = [];
   const longLengthsCm: number[] = [];
 
   for (let c = 0; c < renderStrands.curveCount; c++) {
     const dMm = renderStrands.rootWidthCm[c] * 10;
+    rootDiametersMm.push(dMm);
     if (dMm < minRootDiamMm) minRootDiamMm = dMm;
     if (dMm > maxRootDiamMm) maxRootDiamMm = dMm;
 
@@ -441,6 +496,7 @@ export function buildUnifiedGroomExportPayload(
   if (!Number.isFinite(minRootDiamMm)) {
     minRootDiamMm = maxRootDiamMm = 0;
   }
+  const medianRootDiamMm = computeMedian(rootDiametersMm);
 
   const pivotZCm = fittedTarget
     ? Math.round(targetHead!.neckPivot[1] * fittedTarget.nativeToCm * 100) / 100
@@ -460,6 +516,15 @@ export function buildUnifiedGroomExportPayload(
     guideCount: guides.curveCount,
   };
 
+  const targetResiduals =
+    fittedTarget && targetHead
+      ? evaluateFullHeadRootResiduals(
+          targetHead,
+          renderStrands.previewPositions,
+          P
+        )
+      : null;
+
   const totalExportedCurves = renderStrands.curveCount + guides.curveCount;
   const metrics: GroomPhysicalExportMetrics = {
     visibleRenderCount: renderStrands.curveCount,
@@ -469,18 +534,30 @@ export function buildUnifiedGroomExportPayload(
     totalExportedPoints: totalExportedCurves * P,
     shortCoverageCount: shortLengthsMm.length,
     longStrandCount: longLengthsCm.length,
-    shortMedianLengthMm: Math.round(computeMedian(shortLengthsMm) * 10) / 10,
+    shortMedianLengthMm: Math.round(computeMedian(shortLengthsMm) * 100) / 100,
     longMedianLengthCm: Math.round(computeMedian(longLengthsCm) * 100) / 100,
+    physicalFiberDiameterMm: Math.round(physicalFiberDiameterMm * 1000) / 1000,
     minRootDiameterMm: Math.round(minRootDiamMm * 1000) / 1000,
+    medianRootDiameterMm: Math.round(medianRootDiamMm * 1000) / 1000,
     maxRootDiameterMm: Math.round(maxRootDiamMm * 1000) / 1000,
     hasTargetHeadFit: Boolean(fittedTarget),
+    transferMode: fittedTarget
+      ? referenceAnchors
+        ? 'lod0Barycentric'
+        : 'heuristic'
+      : 'unfitted',
+    ...(referenceAnchors
+      ? { referenceHeadName: referenceAnchors.referenceName }
+      : {}),
     fittedTargetRoots: fittedTarget?.fittedScalpRootCount ?? 0,
     totalTargetScalpRoots: fittedTarget?.totalScalpRootCount ?? 0,
+    targetResiduals: targetResiduals,
   };
 
   return {
     exportedGroupIds,
     exportTransform: cleanTransform,
+    targetImportFrame,
     pivotZCm,
     tipTaperPower,
     guides,

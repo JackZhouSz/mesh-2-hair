@@ -7,6 +7,7 @@ import {
   serializeStrandCloudToAlembicBlob,
 } from './alembicExporter';
 import {
+  DEFAULT_TARGET_IMPORT_FRAME,
   buildPhysicalExportPreviewGuidesGeometry,
   buildPhysicalExportPreviewHairGeometry,
   buildUnifiedGroomExportPayload,
@@ -14,12 +15,15 @@ import {
   type UnifiedGroomExportPayload,
 } from './groomExportContract';
 import {
+  type BlenderBundleFileNames,
   type SerializedHairCurveDocument,
   buildBlenderMetaHumanPythonScript,
+  resolveBlenderBundleFilenames,
   resolveExportAllowedGroupIds,
   serializeStrandCloudToBlenderOBJ,
   serializeStrandCloudToJSON,
 } from './serializers';
+import { buildZipArchive } from './zipBundler';
 import { extractIntermediateSurface } from './stages/1_surfaceExtractor';
 import { solveSurfaceFlowField } from './stages/2_flowFieldSolver';
 import { segmentHairVolume } from './stages/3_regionSegmenter';
@@ -33,8 +37,17 @@ import {
   restoreStrandSculptSnapshot,
 } from './groom/StrandSculptEngine';
 import {
-  extractTargetHeadSurface,
+  type CanonicalLod0HeadMesh,
   type TargetHeadSurface,
+  bakeReferenceLod0RootAnchors,
+  computeReferenceToSourceAlignment,
+  createDefaultReferenceOverlayAdjustment,
+  deserializeReferenceRootAnchorSet,
+  extractCanonicalLod0HeadMesh,
+  extractTargetHeadSurface,
+  sanitizeReferenceOverlayAdjustment,
+  serializeReferenceRootAnchorSet,
+  verifyTargetHeadTopology,
 } from './targetFitting';
 import type {
   AnalyzedSurface,
@@ -45,10 +58,16 @@ import type {
   GroomExportTransform,
   Mesh2HairBuildOutput,
   Mesh2HairPipelineConfig,
+  ReferenceOverlayAdjustment,
+  ReferenceRootAnchorSet,
+  ReferenceToSourceAlignment,
   SegmentationConfig,
   SegmentedHairVolume,
+  SerializedReferenceRootAnchorSet,
   StrandSculptSnapshot,
   StrandTraceConfig,
+  TargetImportFrame,
+  TopologyCompatibilityResult,
   TracedStrandCloud,
 } from './types';
 
@@ -67,6 +86,8 @@ function buildSegmentationCacheKey(cfg: SegmentationConfig): string {
     cfg.regionMode ?? '',
     cfg.chromaThreshold.toFixed(4),
     (cfg.chromaSpillSuppression ?? 0.92).toFixed(4),
+    (cfg.useAccessoryKey ?? true) ? 'ak1' : 'ak0',
+    (cfg.accessoryThreshold ?? 0.16).toFixed(4),
     cfg.customRootPoints && cfg.customRootPoints.length > 0
       ? cfg.customRootPoints
           .map((p) => `${p[0].toFixed(4)},${p[1].toFixed(4)},${p[2].toFixed(4)}`)
@@ -140,6 +161,12 @@ export class Mesh2HairPipeline {
   private untouchedSculptSnapshot: StrandSculptSnapshot | null = null;
   private mannequinGeometry: THREE.BufferGeometry | null = null;
   private targetHead: TargetHeadSurface | null = null;
+  private targetImportFrame: TargetImportFrame = DEFAULT_TARGET_IMPORT_FRAME;
+  private referenceHead: CanonicalLod0HeadMesh | null = null;
+  private referenceOverlayAdjustment: ReferenceOverlayAdjustment =
+    createDefaultReferenceOverlayAdjustment();
+  private referenceAlignment: ReferenceToSourceAlignment | null = null;
+  private referenceAnchors: ReferenceRootAnchorSet | null = null;
 
   private lastSegKey = '';
   private lastTraceKey = '';
@@ -168,6 +195,15 @@ export class Mesh2HairPipeline {
     this.volume = null;
     this.strands = null;
     this.untouchedSculptSnapshot = null;
+    this.referenceAlignment = this.referenceHead
+      ? computeReferenceToSourceAlignment(
+          this.referenceHead,
+          analyzed,
+          null,
+          this.referenceOverlayAdjustment
+        )
+      : null;
+    this.referenceAnchors = null;
     this.lastSegKey = '';
     this.lastTraceKey = '';
 
@@ -198,7 +234,159 @@ export class Mesh2HairPipeline {
     if (!this.strands) return false;
     const target = snapshot ?? this.untouchedSculptSnapshot;
     if (!target) return false;
-    return restoreStrandSculptSnapshot(this.strands, target);
+    const ok = restoreStrandSculptSnapshot(this.strands, target);
+    if (ok) {
+      if (this.referenceHead && this.surface) {
+        this.rebakeReferenceAnchors();
+      } else if (
+        this.referenceAnchors &&
+        this.referenceAnchors.strandCount !== this.strands.strandCount
+      ) {
+        this.referenceAnchors = null;
+      }
+    }
+    return ok;
+  }
+
+  /**
+   * Attaches or clears a custom Reference MetaHuman `LOD0` Head `.GLB` (`metahuman-head.glb`),
+   * aligns it to the SOURCE mannequin via bilateral ear centres and crown, and bakes per-root
+   * `(LOD0 triangleIndex, barycentricWeights)` anchors whenever traced strands exist.
+   */
+  public setReferenceHead(
+    rawRoot: THREE.Object3D | null,
+    name = 'metahuman-head.glb',
+    adjustment?: Partial<ReferenceOverlayAdjustment> | null
+  ): CanonicalLod0HeadMesh | null {
+    if (adjustment !== undefined) {
+      this.referenceOverlayAdjustment =
+        sanitizeReferenceOverlayAdjustment(adjustment);
+    }
+    if (!rawRoot) {
+      this.referenceHead = null;
+      this.referenceAlignment = null;
+      this.referenceAnchors = null;
+      return null;
+    }
+    this.referenceHead = extractCanonicalLod0HeadMesh(rawRoot, name);
+    this.refreshReferenceAlignmentAndAnchors();
+    return this.referenceHead;
+  }
+
+  public getReferenceHead(): CanonicalLod0HeadMesh | null {
+    return this.referenceHead;
+  }
+
+  public setReferenceOverlayAdjustment(
+    adjustment: Partial<ReferenceOverlayAdjustment> | null
+  ): ReferenceToSourceAlignment | null {
+    this.referenceOverlayAdjustment =
+      sanitizeReferenceOverlayAdjustment(adjustment);
+    this.refreshReferenceAlignmentAndAnchors();
+    return this.referenceAlignment;
+  }
+
+  public getReferenceOverlayAdjustment(): ReferenceOverlayAdjustment {
+    return { ...this.referenceOverlayAdjustment };
+  }
+
+  public getReferenceAlignment(): ReferenceToSourceAlignment | null {
+    return this.referenceAlignment;
+  }
+
+  public rebakeReferenceAnchors(): ReferenceRootAnchorSet | null {
+    this.refreshReferenceAlignmentAndAnchors();
+    return this.referenceAnchors;
+  }
+
+  public getReferenceAnchors(): ReferenceRootAnchorSet | null {
+    return this.referenceAnchors;
+  }
+
+  public setSerializedReferenceAnchors(
+    doc: SerializedReferenceRootAnchorSet | null
+  ): ReferenceRootAnchorSet | null {
+    if (!doc) {
+      if (!this.referenceHead) {
+        this.referenceAnchors = null;
+        this.referenceAlignment = null;
+      }
+      return null;
+    }
+    const restored = deserializeReferenceRootAnchorSet(doc);
+    if (this.strands && restored.strandCount !== this.strands.strandCount) {
+      if (this.referenceHead && this.surface) {
+        this.referenceOverlayAdjustment = sanitizeReferenceOverlayAdjustment(
+          restored.alignment.adjustment
+        );
+        this.refreshReferenceAlignmentAndAnchors();
+        return this.referenceAnchors;
+      }
+      return null;
+    }
+    this.referenceAnchors = restored;
+    this.referenceAlignment = restored.alignment;
+    this.referenceOverlayAdjustment = sanitizeReferenceOverlayAdjustment(
+      restored.alignment.adjustment
+    );
+    return restored;
+  }
+
+  public getSerializedReferenceAnchors(): SerializedReferenceRootAnchorSet | null {
+    if (!this.referenceAnchors) return null;
+    return serializeReferenceRootAnchorSet(this.referenceAnchors);
+  }
+
+  public verifyCurrentTargetTopology(): TopologyCompatibilityResult | null {
+    if (!this.targetHead) return null;
+    const anchorOrRef: ReferenceRootAnchorSet | null =
+      this.referenceAnchors ??
+      (this.referenceHead && this.referenceAlignment
+        ? {
+            referenceName: this.referenceHead.name,
+            referenceMeshName: this.referenceHead.meshName,
+            referenceTriangleCount: this.referenceHead.triangleCount,
+            referenceVertexCount: this.referenceHead.vertexCount,
+            referenceTopologyHash: this.referenceHead.indexBufferHash,
+            referenceEdgeAdjacencyHash: this.referenceHead.edgeAdjacencyHash,
+            referenceUnitToCm: this.referenceHead.unitToCm,
+            referenceLandmarks: this.referenceHead.landmarks,
+            alignment: this.referenceAlignment,
+            strandCount: 0,
+            pointsPerStrand: 0,
+            triIndices: new Uint32Array(0),
+            baryUV: new Float32Array(0),
+            refAnchorPositions: new Float32Array(0),
+            refAnchorNormals: new Float32Array(0),
+            anchoredScalpCount: 0,
+            createdAt: '',
+          }
+        : null);
+    return verifyTargetHeadTopology(anchorOrRef, this.targetHead.canonicalLod0);
+  }
+
+  private refreshReferenceAlignmentAndAnchors(): void {
+    if (!this.referenceHead || !this.surface) {
+      if (!this.referenceHead && !this.referenceAnchors) {
+        this.referenceAlignment = null;
+      }
+      return;
+    }
+    this.referenceAlignment = computeReferenceToSourceAlignment(
+      this.referenceHead,
+      this.surface,
+      this.volume,
+      this.referenceOverlayAdjustment
+    );
+    if (this.strands) {
+      this.referenceAnchors = bakeReferenceLod0RootAnchors(
+        this.strands,
+        this.referenceHead,
+        this.referenceAlignment
+      );
+    } else {
+      this.referenceAnchors = null;
+    }
   }
 
   /**
@@ -208,8 +396,12 @@ export class Mesh2HairPipeline {
    */
   public setTargetHead(
     rawRoot: THREE.Object3D | null,
-    name = 'target-head.glb'
+    name = 'target-head.glb',
+    targetImportFrame?: TargetImportFrame
   ): TargetHeadSurface | null {
+    if (targetImportFrame) {
+      this.targetImportFrame = targetImportFrame;
+    }
     if (!rawRoot) {
       this.targetHead = null;
       return null;
@@ -222,19 +414,31 @@ export class Mesh2HairPipeline {
     return this.targetHead;
   }
 
+  public setTargetImportFrame(frame: TargetImportFrame): void {
+    this.targetImportFrame = frame;
+  }
+
+  public getTargetImportFrame(): TargetImportFrame {
+    return this.targetImportFrame;
+  }
+
   public buildUnifiedExportPayload(
     geoConfig: GeometryBuildConfig,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    targetImportFrame?: TargetImportFrame
   ): UnifiedGroomExportPayload | null {
     if (!this.strands) return null;
     return buildUnifiedGroomExportPayload(this.strands, {
       volume: this.volume,
       targetHead: this.targetHead,
+      referenceAnchors: this.referenceAnchors,
+      targetImportFrame: targetImportFrame ?? this.targetImportFrame,
       allowedGroups,
       exportTransform,
       baseStrandWidth: geoConfig.strandWidth,
       facialStrandWidth: geoConfig.facialStrandWidth,
+      physicalFiberDiameterMm: geoConfig.physicalFiberDiameterMm,
       tipTaperPower: geoConfig.tipTaperPower ?? 0.68,
     });
   }
@@ -242,7 +446,8 @@ export class Mesh2HairPipeline {
   public buildPhysicalExportPreviewGeometries(
     geoConfig: GeometryBuildConfig,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    targetImportFrame?: TargetImportFrame
   ): {
     hairGeometry: THREE.BufferGeometry;
     guidesGeometry: THREE.BufferGeometry;
@@ -251,7 +456,8 @@ export class Mesh2HairPipeline {
     const payload = this.buildUnifiedExportPayload(
       geoConfig,
       allowedGroups,
-      exportTransform
+      exportTransform,
+      targetImportFrame
     );
     if (!payload) return null;
     return {
@@ -264,16 +470,20 @@ export class Mesh2HairPipeline {
   public getPhysicalExportMetrics(
     geoConfig: GeometryBuildConfig,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    targetImportFrame?: TargetImportFrame
   ): GroomPhysicalExportMetrics | null {
     if (!this.strands) return null;
     return computeGroomPhysicalExportMetrics(this.strands, {
       volume: this.volume,
       targetHead: this.targetHead,
+      referenceAnchors: this.referenceAnchors,
+      targetImportFrame: targetImportFrame ?? this.targetImportFrame,
       allowedGroups,
       exportTransform,
       baseStrandWidth: geoConfig.strandWidth,
       facialStrandWidth: geoConfig.facialStrandWidth,
+      physicalFiberDiameterMm: geoConfig.physicalFiberDiameterMm,
       tipTaperPower: geoConfig.tipTaperPower ?? 0.68,
     });
   }
@@ -352,7 +562,8 @@ export class Mesh2HairPipeline {
    */
   public computeUE5ExportBoundsCm(
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    targetImportFrame?: TargetImportFrame
   ): GroomExportBoundsCm | null {
     if (!this.strands) return null;
     return computeGroomExportBoundsInUE5Cm(
@@ -360,7 +571,9 @@ export class Mesh2HairPipeline {
       this.volume,
       allowedGroups,
       exportTransform,
-      this.targetHead
+      this.targetHead,
+      targetImportFrame ?? this.targetImportFrame,
+      this.referenceAnchors
     );
   }
 
@@ -406,6 +619,15 @@ export class Mesh2HairPipeline {
       this.strands = null;
       this.untouchedSculptSnapshot = null;
       this.lastTraceKey = '';
+      if (this.referenceHead) {
+        this.referenceAlignment = computeReferenceToSourceAlignment(
+          this.referenceHead,
+          this.surface,
+          this.volume,
+          this.referenceOverlayAdjustment
+        );
+        this.referenceAnchors = null;
+      }
     }
 
     const totalMs = performance.now() - totalStart;
@@ -462,6 +684,15 @@ export class Mesh2HairPipeline {
       traceMs = performance.now() - tTrace;
       this.lastTraceMs = traceMs;
       this.lastTraceKey = traceKey;
+
+      if (this.referenceHead) {
+        this.refreshReferenceAlignmentAndAnchors();
+      } else if (
+        this.referenceAnchors &&
+        this.referenceAnchors.strandCount !== this.strands.strandCount
+      ) {
+        this.referenceAnchors = null;
+      }
     }
 
     const tGeo = performance.now();
@@ -631,7 +862,9 @@ export class Mesh2HairPipeline {
     allowedGroups?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null,
     facialStrandWidth?: number,
-    tipTaperPower = 0.68
+    tipTaperPower = 0.68,
+    targetImportFrame?: TargetImportFrame,
+    physicalFiberDiameterMm?: number
   ): SerializedHairCurveDocument {
     if (!this.strands) {
       throw new Error(
@@ -649,7 +882,10 @@ export class Mesh2HairPipeline {
       exportTransform,
       {
         targetHead: this.targetHead,
+        referenceAnchors: this.referenceAnchors,
+        targetImportFrame: targetImportFrame ?? this.targetImportFrame,
         facialStrandWidth,
+        physicalFiberDiameterMm,
         tipTaperPower,
       }
     );
@@ -662,7 +898,8 @@ export class Mesh2HairPipeline {
   public exportBlenderCurvesOBJ(
     coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    targetImportFrame?: TargetImportFrame
   ): string {
     if (!this.strands) {
       throw new Error(
@@ -676,7 +913,9 @@ export class Mesh2HairPipeline {
       this.surface?.name ?? 'model',
       allowedGroups,
       exportTransform,
-      this.targetHead
+      this.targetHead,
+      targetImportFrame ?? this.targetImportFrame,
+      this.referenceAnchors
     );
   }
 
@@ -703,6 +942,71 @@ export class Mesh2HairPipeline {
   }
 
   /**
+   * Packages matched `<base>-groom-curves.json` (`ue5MetaHumanCentimeters`) + `import_<base>_to_metahuman.py`
+   * into ONE `.zip` archive so browsers never block a second automatic file download.
+   */
+  public exportBlenderMetaHumanZipBytes(options: {
+    rawModelName?: string;
+    locale?: 'en' | 'ru';
+    coordinateSpace?: GroomCoordinateSpace;
+    baseStrandWidth?: number;
+    facialStrandWidth?: number;
+    physicalFiberDiameterMm?: number;
+    tipTaperPower?: number;
+    allowedGroups?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    targetImportFrame?: TargetImportFrame;
+    unfittedLabel?: boolean;
+  } = {}): {
+    zipBytes: Uint8Array;
+    filenames: BlenderBundleFileNames;
+    curvesDoc: SerializedHairCurveDocument;
+    pythonScript: string;
+  } {
+    if (!this.strands) {
+      throw new Error(
+        'Mesh2HairPipeline.exportBlenderMetaHumanZipBytes() requires at least one pipeline run.'
+      );
+    }
+    const modelName = options.rawModelName ?? this.surface?.name ?? 'model';
+    const isUnfitted = options.unfittedLabel ?? this.targetHead === null;
+    const filenames = resolveBlenderBundleFilenames(
+      modelName,
+      options.allowedGroups,
+      isUnfitted
+    );
+    const curvesDoc = this.exportCurvesJSON(
+      100000,
+      options.coordinateSpace ?? 'ue5MetaHumanCentimeters',
+      options.baseStrandWidth ?? 0.0165,
+      options.allowedGroups,
+      options.exportTransform,
+      options.facialStrandWidth,
+      options.tipTaperPower ?? 0.68,
+      options.targetImportFrame,
+      options.physicalFiberDiameterMm
+    );
+    const jsonText = JSON.stringify(curvesDoc, null, 2);
+    const pythonScript = this.exportBlenderMetaHumanScript(
+      filenames.jsonFilename,
+      filenames.abcFilename,
+      options.locale ?? 'en',
+      options.allowedGroups,
+      options.exportTransform
+    );
+    const zipBytes = buildZipArchive([
+      { filename: filenames.jsonFilename, content: jsonText },
+      { filename: filenames.pyFilename, content: pythonScript },
+    ]);
+    return {
+      zipBytes,
+      filenames,
+      curvesDoc,
+      pythonScript,
+    };
+  }
+
+  /**
    * Exports a binary Ogawa v1 `.abc` Alembic Groom directly in the browser (zero Blender/Python intermediate step)
    * conforming to Epic Games' Unreal Engine 5 Groom Spec v1.5 and applying the shared `exportTransform`
    * identically across `/Groom/Guides` and `/Groom/RenderStrands`.
@@ -713,7 +1017,9 @@ export class Mesh2HairPipeline {
     tipTaperPower = 0.68,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null,
-    facialStrandWidth?: number
+    facialStrandWidth?: number,
+    targetImportFrame?: TargetImportFrame,
+    physicalFiberDiameterMm?: number
   ): Blob {
     if (!this.strands) {
       throw new Error(
@@ -724,9 +1030,12 @@ export class Mesh2HairPipeline {
       coordinateSpace,
       volume: this.volume,
       targetHead: this.targetHead,
+      referenceAnchors: this.referenceAnchors,
+      targetImportFrame: targetImportFrame ?? this.targetImportFrame,
       sourceName: this.surface?.name ?? 'model',
       baseStrandWidth,
       facialStrandWidth,
+      physicalFiberDiameterMm,
       tipTaperPower,
       allowedGroups,
       exportTransform,
@@ -746,6 +1055,9 @@ export class Mesh2HairPipeline {
     this.volume = null;
     this.strands = null;
     this.targetHead = null;
+    this.referenceHead = null;
+    this.referenceAlignment = null;
+    this.referenceAnchors = null;
     this.lastSegKey = '';
     this.lastTraceKey = '';
   }

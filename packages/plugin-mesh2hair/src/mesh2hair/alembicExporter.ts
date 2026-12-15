@@ -15,7 +15,9 @@ import type {
   GroomExportBoundsCm,
   GroomExportFilter,
   GroomExportTransform,
+  ReferenceRootAnchorSet,
   SegmentedHairVolume,
+  TargetImportFrame,
   TracedStrandCloud,
 } from './types';
 
@@ -511,12 +513,16 @@ export function computeGroomExportBoundsInUE5Cm(
   volume?: SegmentedHairVolume | null,
   allowedGroups?: GroomExportFilter | readonly number[] | null,
   exportTransform?: Partial<GroomExportTransform> | null,
-  targetHead?: TargetHeadSurface | null
+  targetHead?: TargetHeadSurface | null,
+  targetImportFrame?: TargetImportFrame,
+  referenceAnchors?: ReferenceRootAnchorSet | null
 ): GroomExportBoundsCm | null {
   try {
     const payload = buildUnifiedGroomExportPayload(cloud, {
       volume,
       targetHead,
+      referenceAnchors,
+      targetImportFrame,
       allowedGroups,
       exportTransform,
     });
@@ -531,10 +537,13 @@ export function computeGroomPhysicalExportMetrics(
   options: {
     volume?: SegmentedHairVolume | null;
     targetHead?: TargetHeadSurface | null;
+    referenceAnchors?: ReferenceRootAnchorSet | null;
+    targetImportFrame?: TargetImportFrame;
     allowedGroups?: GroomExportFilter | readonly number[] | null;
     exportTransform?: Partial<GroomExportTransform> | null;
     baseStrandWidth?: number;
     facialStrandWidth?: number;
+    physicalFiberDiameterMm?: number;
     tipTaperPower?: number;
   } = {}
 ): GroomPhysicalExportMetrics | null {
@@ -549,9 +558,14 @@ export interface AlembicExportOptions {
   coordinateSpace?: GroomCoordinateSpace;
   volume?: SegmentedHairVolume | null;
   targetHead?: TargetHeadSurface | null;
+  /** Baked Reference `LOD0` triangle + barycentric root anchors for exact topology transfer & destination UV interpolation */
+  referenceAnchors?: ReferenceRootAnchorSet | null;
+  targetImportFrame?: TargetImportFrame;
   sourceName?: string;
   baseStrandWidth?: number;
   facialStrandWidth?: number;
+  /** Explicit physical root fiber diameter in millimeters (`mm`, default `0.10 mm`) */
+  physicalFiberDiameterMm?: number;
   tipTaperPower?: number;
   guidesOnly?: boolean;
   /** Independent export group filter (e.g. 'scalpOnly' -> group 0 only, excluding mustache & beard) */
@@ -587,10 +601,13 @@ export function serializeStrandCloudToAlembicBytes(
   const unified = buildUnifiedGroomExportPayload(cloud, {
     volume: options.volume,
     targetHead: options.targetHead,
+    referenceAnchors: options.referenceAnchors,
+    targetImportFrame: options.targetImportFrame,
     allowedGroups: options.allowedGroups,
     exportTransform: cleanTransform,
     baseStrandWidth,
     facialStrandWidth,
+    physicalFiberDiameterMm: options.physicalFiberDiameterMm,
     tipTaperPower,
   });
 
@@ -648,7 +665,7 @@ export function serializeStrandCloudToAlembicBytes(
         ? 'Blender Groom (m)'
         : 'Normalized Y-Up';
   const targetDesc = options.targetHead
-    ? ` [TargetGLB=${options.targetHead.name}]`
+    ? ` [TargetGLB=${options.targetHead.name}, frame=${unified.targetImportFrame}]`
     : '';
   const xfDesc = isIdentityGroomExportTransform(cleanTransform)
     ? ''
@@ -676,6 +693,8 @@ export interface ParsedAlembicCurveObject {
   groomRootUvExtent: number;
   groomWidth: Float32Array;
   groomColor: Float32Array;
+  groomColorExtent: number;
+  groomColorPod: number;
 }
 
 export function inspectAlembicGroomArchive(bytes: Uint8Array): {
@@ -799,11 +818,13 @@ export function inspectAlembicGroomArchive(bytes: Uint8Array): {
       const geomChildren = readCompoundProps(geomProp.ptr);
       const pProp = geomChildren.get('P');
       const nVertsProp = geomChildren.get('nVertices');
-      const widthProp = geomChildren.get('width');
+      const widthProp =
+        geomChildren.get('width') ?? geomChildren.get('widths');
       const arbProp = geomChildren.get('.arbGeomParams');
       if (pProp && nVertsProp && arbProp) {
         const arb = readCompoundProps(arbProp.ptr);
         const uvProp = arb.get('groom_root_uv')!;
+        const colProp = arb.get('groom_color')!;
         objects[objName] = {
           name: objName,
           nVertices: toI32(readLeafRawSample(nVertsProp)),
@@ -817,7 +838,9 @@ export function inspectAlembicGroomArchive(bytes: Uint8Array): {
           groomRootUv: toF32(readLeafRawSample(uvProp)),
           groomRootUvExtent: uvProp.extent,
           groomWidth: toF32(readLeafRawSample(arb.get('groom_width')!)),
-          groomColor: toF32(readLeafRawSample(arb.get('groom_color')!)),
+          groomColor: toF32(readLeafRawSample(colProp)),
+          groomColorExtent: colProp.extent,
+          groomColorPod: colProp.pod,
         };
       }
     }

@@ -16,16 +16,42 @@ import type {
   Mesh2HairPipelineConfig,
   PipelineRunOptions,
   PipelineStageTimings,
+  ReferenceOverlayAdjustment,
   ResolvedFacialHairMode,
   ResolvedGenerationMethod,
   ResolvedHairstyleType,
   SemanticZonePresenceFlags,
   SemanticZoneTriangleCounts,
   SerializedHairCurveDocument,
+  SerializedReferenceRootAnchorSet,
   StrandSculptSnapshot,
+  TargetImportFrame,
+  TopologyCompatibilityResult,
 } from './mesh2hair';
 
-export type WizardStepId = 'model' | 'semantics' | 'shape' | 'simulation';
+export type WizardStepId =
+  | 'model'
+  | 'semantics'
+  | 'shape'
+  | 'export'
+  | 'simulation';
+
+export type ExportDestinationId = 'unreal' | 'blender';
+
+export type TargetFitStatus =
+  | 'unfitted'
+  | 'fitting'
+  | 'fitted'
+  | 'stale'
+  | 'failed';
+
+export type TargetFitFailureKind =
+  | 'none'
+  | 'noScalp'
+  | 'highResidual'
+  | 'parse'
+  | 'missingReference'
+  | 'topologyMismatch';
 
 export type ExampleModelId = 'tripoMale' | 'femaleLong';
 
@@ -91,14 +117,38 @@ export interface TargetHeadSummary {
   detectedUnit: 'm' | 'cm';
   boundsMin: [number, number, number];
   boundsMax: [number, number, number];
+  topologyHash?: string;
+}
+
+export interface ReferenceHeadSummary {
+  name: string;
+  meshName: string;
+  triangleCount: number;
+  vertexCount: number;
+  hasMeshUVs: boolean;
+  detectedUnit: 'm' | 'cm';
+  topologyHash: string;
+  anchoredScalpCount: number;
+  totalStrands: number;
+  isPersistedAnchorsOnly: boolean;
 }
 
 export interface ExportPreviewConfig {
   enabled: boolean;
   showGuides: boolean;
   showTargetHead?: boolean;
+  compareSource?: boolean;
+  targetImportFrame?: TargetImportFrame;
   transform: GroomExportTransform;
   filter: GroomExportFilter;
+}
+
+export interface BlenderMetaHumanZipResult {
+  blob: Blob;
+  zipFilename: string;
+  jsonFilename: string;
+  pyFilename: string;
+  abcFilename: string;
 }
 
 export interface HairStats {
@@ -136,6 +186,7 @@ export interface Mesh2HairPluginHistorySlice {
   physics: ChaosPhysicsConfig;
   manualOverrides: Int8Array | null;
   sculptSnapshot: StrandSculptSnapshot | null;
+  referenceOverlayAdjustment?: ReferenceOverlayAdjustment;
 }
 
 export interface Mesh2HairPluginCallbacks {
@@ -174,6 +225,36 @@ export interface Mesh2HairPluginController {
   updatePhysicsConfig(nextPhysics: ChaosPhysicsConfig): void;
   triggerPhysicsImpulse(): void;
   resetPhysicsState(): void;
+  loadReferenceHeadFromFile(file: File): Promise<ReferenceHeadSummary>;
+  loadReferenceHeadFromBytes(
+    bytes: ArrayBuffer | Uint8Array,
+    name: string,
+    adjustment?: Partial<ReferenceOverlayAdjustment> | null
+  ): Promise<ReferenceHeadSummary>;
+  setReferenceHeadObject(
+    rawRoot: THREE.Object3D | null,
+    name?: string,
+    adjustment?: Partial<ReferenceOverlayAdjustment> | null
+  ): ReferenceHeadSummary | null;
+  useTargetHeadAsReference(): ReferenceHeadSummary | null;
+  useReferenceHeadAsTarget(): TargetHeadSummary | null;
+  clearReferenceHead(): void;
+  getReferenceHeadSummary(): ReferenceHeadSummary | null;
+  getReferenceHeadBytes(): Uint8Array | null;
+  setReferenceOverlayVisible(visible: boolean): void;
+  isReferenceOverlayVisible(): boolean;
+  previewReferenceOverlayAdjustment(
+    adjustment: Partial<ReferenceOverlayAdjustment> | null
+  ): void;
+  setReferenceOverlayAdjustment(
+    adjustment: Partial<ReferenceOverlayAdjustment> | null
+  ): ReferenceHeadSummary | null;
+  getReferenceOverlayAdjustment(): ReferenceOverlayAdjustment;
+  getSerializedReferenceAnchors(): SerializedReferenceRootAnchorSet | null;
+  setSerializedReferenceAnchors(
+    doc: SerializedReferenceRootAnchorSet | null
+  ): ReferenceHeadSummary | null;
+  getTopologyCompatibility(): TopologyCompatibilityResult | null;
   loadTargetHeadFromFile(file: File): Promise<TargetHeadSummary>;
   setTargetHeadObject(
     rawRoot: THREE.Object3D | null,
@@ -181,6 +262,8 @@ export interface Mesh2HairPluginController {
   ): TargetHeadSummary | null;
   clearTargetHead(): void;
   getTargetHeadSummary(): TargetHeadSummary | null;
+  setTargetImportFrame(frame: TargetImportFrame): void;
+  getTargetImportFrame(): TargetImportFrame;
   setExportPreview(config: ExportPreviewConfig): void;
   getExportBoundsCm(
     exportFilter?: GroomExportFilter | readonly number[] | null,
@@ -211,6 +294,13 @@ export interface Mesh2HairPluginController {
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): string;
+  exportBlenderMetaHumanZip(options?: {
+    locale?: 'en' | 'ru';
+    coordinateSpace?: GroomCoordinateSpace;
+    exportFilter?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    unfittedLabel?: boolean;
+  }): BlenderMetaHumanZipResult;
   exportGroomAlembic(
     coordinateSpace?: GroomCoordinateSpace,
     exportFilter?: GroomExportFilter | readonly number[] | null,

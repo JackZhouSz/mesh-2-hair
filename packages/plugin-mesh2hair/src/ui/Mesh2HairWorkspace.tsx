@@ -5,6 +5,7 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Focus,
   Layers,
   Paintbrush,
   Plus,
@@ -32,13 +33,16 @@ import {
 import { createMesh2HairStudioPlugin } from '../Mesh2HairStudioPlugin';
 import { useI18n } from '../i18n';
 import {
+  DEFAULT_TARGET_IMPORT_FRAME,
   applyPresetToConfig,
   createDefaultChaosPhysicsConfig,
   createDefaultGroomExportTransform,
   createDefaultGroomSculptConfig,
   createDefaultPipelineConfig,
+  createDefaultReferenceOverlayAdjustment,
   createGroomExportFilter,
   sanitizeGroomExportTransform,
+  sanitizeReferenceOverlayAdjustment,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
   type GroomExportFilter,
@@ -48,17 +52,31 @@ import {
   type HairRootPoint,
   type HairStylePresetId,
   type Mesh2HairPipelineConfig,
+  type ReferenceOverlayAdjustment,
+  type TargetImportFrame,
   type TextureSamplingMode,
+  type TopologyCompatibilityResult,
 } from '../mesh2hair';
+import {
+  createProjectDocumentV1,
+  loadWorkspaceProjectFromIndexedDb,
+  parseProjectFromJsonString,
+  saveWorkspaceProjectToIndexedDb,
+  serializeProjectToJsonString,
+} from '../projectPersistence';
 import type {
   BaseMeshVisibility,
   ExampleModelId,
+  ExportDestinationId,
   HairStats,
   HairViewportSettings,
   Mesh2HairPluginController,
   Mesh2HairPluginHistorySlice,
+  ReferenceHeadSummary,
   SculptOverlayState,
   SemanticBrushConfig,
+  TargetFitFailureKind,
+  TargetFitStatus,
   TargetHeadSummary,
   ViewDisplayMode,
   WizardStepId,
@@ -141,6 +159,9 @@ function clonePluginHistorySlice(
     physics: { ...s.physics },
     manualOverrides: s.manualOverrides,
     sculptSnapshot: s.sculptSnapshot,
+    referenceOverlayAdjustment: s.referenceOverlayAdjustment
+      ? { ...s.referenceOverlayAdjustment }
+      : createDefaultReferenceOverlayAdjustment(),
   };
 }
 
@@ -241,6 +262,8 @@ export function Mesh2HairWorkspace({
     createDefaultGroomSculptConfig()
   );
   const [sculptShelfOpen, setSculptShelfOpen] = useState(true);
+  const [exportDestination, setExportDestination] =
+    useState<ExportDestinationId>('unreal');
   const [exportSpace, setExportSpace] = useState<GroomCoordinateSpace>(
     'ue5MetaHumanCentimeters'
   );
@@ -250,12 +273,32 @@ export function Mesh2HairWorkspace({
   const [exportTransform, setExportTransform] = useState<GroomExportTransform>(
     () => createDefaultGroomExportTransform()
   );
-  const [exportPreviewEnabled, setExportPreviewEnabled] = useState(false);
+  const [exportPreviewEnabled, setExportPreviewEnabled] = useState(true);
   const [exportPreviewShowGuides, setExportPreviewShowGuides] = useState(true);
   const [exportPreviewShowTargetHead, setExportPreviewShowTargetHead] =
     useState(true);
+  const [exportCompareSource, setExportCompareSource] = useState(false);
+  const [isCpuRebuildPending, setIsCpuRebuildPending] = useState(false);
+  const [referenceHeadSummary, setReferenceHeadSummary] =
+    useState<ReferenceHeadSummary | null>(null);
+  const [referenceOverlayVisible, setReferenceOverlayVisible] = useState(false);
+  const [referenceOverlayAdjustment, setReferenceOverlayAdjustment] =
+    useState<ReferenceOverlayAdjustment>(() =>
+      createDefaultReferenceOverlayAdjustment()
+    );
+  const [topologyCompatibility, setTopologyCompatibility] =
+    useState<TopologyCompatibilityResult | null>(null);
   const [targetHeadSummary, setTargetHeadSummary] =
     useState<TargetHeadSummary | null>(null);
+  const [targetFitLifecycle, setTargetFitLifecycle] = useState<
+    'idle' | 'fitting' | 'failedNoScalp' | 'failedParse'
+  >('idle');
+  const [failedTargetName, setFailedTargetName] = useState<string | null>(null);
+  const [targetImportFrame, setTargetImportFrame] =
+    useState<TargetImportFrame>(DEFAULT_TARGET_IMPORT_FRAME);
+  const hasRestoredWorkspaceRef = useRef(false);
+  const latestConfigRef = useRef(config);
+  latestConfigRef.current = config;
 
   // Direct imperative DOM refs for zero-latency 120Hz brush cursor & scissors cut-line overlay
   const sculptOverlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -299,6 +342,7 @@ export function Mesh2HairWorkspace({
       physics: createDefaultChaosPhysicsConfig(),
       manualOverrides: null,
       sculptSnapshot: null,
+      referenceOverlayAdjustment: createDefaultReferenceOverlayAdjustment(),
     }),
     []
   );
@@ -409,7 +453,13 @@ export function Mesh2HairWorkspace({
       initialConfig: initialCfg,
       initialViewport: INITIAL_VIEWPORT,
       callbacks: {
-        onStatsChange: (nextStats) => setStats(nextStats),
+        onStatsChange: (nextStats) => {
+          setStats(nextStats);
+          if (pluginRef.current) {
+            setReferenceHeadSummary(pluginRef.current.getReferenceHeadSummary());
+            setTopologyCompatibility(pluginRef.current.getTopologyCompatibility());
+          }
+        },
         onBrushCommit: (overrides) => {
           history.commit((prev) => ({
             ...prev,
@@ -443,7 +493,50 @@ export function Mesh2HairWorkspace({
     engineRef.current = engine;
     pluginRef.current = hairApi;
 
+    let cancelled = false;
+    void loadWorkspaceProjectFromIndexedDb().then(async (bundle) => {
+      if (cancelled) return;
+      if (bundle) {
+        const proj = bundle.project;
+        setExportDestination(proj.exportDestination);
+        setExportSpace(proj.exportSpace);
+        setExportFilter(proj.exportFilter);
+        setExportTransform(proj.exportTransform);
+        setTargetImportFrame(proj.targetImportFrame);
+        hairApi.setTargetImportFrame(proj.targetImportFrame);
+        setReferenceOverlayAdjustment(proj.referenceOverlayAdjustment);
+
+        if (bundle.referenceHeadGlbBytes) {
+          try {
+            const refSum = await hairApi.loadReferenceHeadFromBytes(
+              bundle.referenceHeadGlbBytes,
+              bundle.referenceHeadName || 'metahuman-head.glb',
+              proj.referenceOverlayAdjustment
+            );
+            if (!cancelled) {
+              setReferenceHeadSummary(refSum);
+              setTopologyCompatibility(hairApi.getTopologyCompatibility());
+            }
+          } catch {
+            if (!cancelled && proj.referenceAnchors) {
+              setReferenceHeadSummary(
+                hairApi.setSerializedReferenceAnchors(proj.referenceAnchors)
+              );
+              setTopologyCompatibility(hairApi.getTopologyCompatibility());
+            }
+          }
+        } else if (proj.referenceAnchors) {
+          setReferenceHeadSummary(
+            hairApi.setSerializedReferenceAnchors(proj.referenceAnchors)
+          );
+          setTopologyCompatibility(hairApi.getTopologyCompatibility());
+        }
+      }
+      hasRestoredWorkspaceRef.current = true;
+    });
+
     return () => {
+      cancelled = true;
       if (cpuRebuildTimerRef.current !== null) {
         window.clearTimeout(cpuRebuildTimerRef.current);
       }
@@ -493,8 +586,10 @@ export function Mesh2HairWorkspace({
       }
 
       const delayMs = traceOrSegChanged ? 120 : 80;
+      setIsCpuRebuildPending(true);
       cpuRebuildTimerRef.current = window.setTimeout(() => {
         cpuRebuildTimerRef.current = null;
+        setIsCpuRebuildPending(false);
         pluginRef.current?.updatePipelineConfig(nextConfig);
       }, delayMs);
     },
@@ -512,6 +607,7 @@ export function Mesh2HairWorkspace({
         window.clearTimeout(cpuRebuildTimerRef.current);
         cpuRebuildTimerRef.current = null;
       }
+      setIsCpuRebuildPending(false);
 
       const prevP = prev.pluginState;
       const nextP = next.pluginState;
@@ -554,6 +650,29 @@ export function Mesh2HairWorkspace({
           (nextP.sculptSnapshot !== null && (configChanged || overridesChanged))
         ) {
           hairApi.applyStrandSculptSnapshot(nextP.sculptSnapshot);
+        }
+
+        const prevAdj =
+          prevP.referenceOverlayAdjustment ??
+          createDefaultReferenceOverlayAdjustment();
+        const nextAdj =
+          nextP.referenceOverlayAdjustment ??
+          createDefaultReferenceOverlayAdjustment();
+        if (
+          prevAdj.scale !== nextAdj.scale ||
+          prevAdj.offsetXMm !== nextAdj.offsetXMm ||
+          prevAdj.offsetYMm !== nextAdj.offsetYMm ||
+          prevAdj.offsetZMm !== nextAdj.offsetZMm ||
+          prevAdj.pitchDeg !== nextAdj.pitchDeg
+        ) {
+          setReferenceOverlayAdjustment(nextAdj);
+          setReferenceHeadSummary(
+            hairApi.setReferenceOverlayAdjustment(nextAdj)
+          );
+          setTopologyCompatibility(hairApi.getTopologyCompatibility());
+        } else {
+          setReferenceHeadSummary(hairApi.getReferenceHeadSummary());
+          setTopologyCompatibility(hairApi.getTopologyCompatibility());
         }
       }
     },
@@ -611,6 +730,11 @@ export function Mesh2HairWorkspace({
           sculptSnapshot: null,
         },
       }));
+      if (cpuRebuildTimerRef.current !== null) {
+        window.clearTimeout(cpuRebuildTimerRef.current);
+        cpuRebuildTimerRef.current = null;
+      }
+      setIsCpuRebuildPending(false);
       setActivePreset(presetId);
       setConfig(nextConfig);
       pluginRef.current?.updatePipelineConfig(nextConfig);
@@ -651,6 +775,11 @@ export function Mesh2HairWorkspace({
         ...prev,
         pluginState: { ...prev.pluginState, config: nextConfig },
       }));
+      if (cpuRebuildTimerRef.current !== null) {
+        window.clearTimeout(cpuRebuildTimerRef.current);
+        cpuRebuildTimerRef.current = null;
+      }
+      setIsCpuRebuildPending(false);
       setConfig(nextConfig);
       pluginRef.current?.updatePipelineConfig(nextConfig);
     },
@@ -937,7 +1066,7 @@ export function Mesh2HairWorkspace({
     [history]
   );
 
-  // Coordinated 4-step wizard progression (gated on an ingested 3D model)
+  // Coordinated 5-step wizard progression (Model -> Markup -> Shape -> Export -> Physics)
   const handleSelectStep = useCallback(
     (nextStep: WizardStepId) => {
       if (
@@ -950,14 +1079,29 @@ export function Mesh2HairWorkspace({
       setWizardStep((prevStep) => {
         if (prevStep === nextStep) return prevStep;
 
+        const wasExportOrSim =
+          prevStep === 'export' || prevStep === 'simulation';
+        const nextIsExportOrSim =
+          nextStep === 'export' || nextStep === 'simulation';
+
+        if (prevStep === 'export' && nextStep !== 'export') {
+          setExportCompareSource(false);
+          setReferenceOverlayVisible(false);
+          pluginRef.current?.setReferenceOverlayVisible(false);
+        }
+
         if (prevStep === 'simulation' && nextStep !== 'simulation') {
-          setExportPreviewEnabled(false);
           setPhysics((p) => {
             const nextP = { ...p, enabled: false };
             physicsEnabledRef.current = false;
             pluginRef.current?.updatePhysicsConfig(nextP);
             return nextP;
           });
+        }
+
+        if (wasExportOrSim && !nextIsExportOrSim) {
+          setExportPreviewEnabled(false);
+          setExportCompareSource(false);
           setViewport((v) => {
             const restored: HairViewportSettings = {
               ...v,
@@ -1056,6 +1200,53 @@ export function Mesh2HairWorkspace({
           });
         }
 
+        if (nextStep === 'export') {
+          // Pause live simulation on entry and default to actual physical export preview
+          setRootEditMode(false);
+          pluginRef.current?.setRootEditMode(false);
+          setManipMode('orbit');
+          engineRef.current?.setManipMode('orbit');
+          setBrush((b) => {
+            if (!b.enabled) return b;
+            const nextB = { ...b, enabled: false };
+            pluginRef.current?.setSemanticBrushConfig(nextB);
+            return nextB;
+          });
+          setSculpt((sc) => {
+            if (!sc.enabled) return sc;
+            const nextSc = { ...sc, enabled: false };
+            pluginRef.current?.setGroomSculptConfig(nextSc);
+            return nextSc;
+          });
+          setPhysics((p) => {
+            if (!p.enabled) return p;
+            const nextP = { ...p, enabled: false };
+            physicsEnabledRef.current = false;
+            pluginRef.current?.updatePhysicsConfig(nextP);
+            return nextP;
+          });
+          setExportPreviewEnabled(true);
+          setExportCompareSource(false);
+          setViewport((v) => {
+            if (!wasExportOrSim) {
+              preSimBaseVisibilityRef.current = v.baseMeshVisibility;
+            }
+            const nextV: HairViewportSettings = {
+              ...v,
+              displayMode: 'converted',
+              showSemanticZones: false,
+              showMacroLocks: false,
+              baseMeshVisibility:
+                v.baseMeshVisibility === 'hidden'
+                  ? 'faceOnly'
+                  : v.baseMeshVisibility,
+            };
+            syncViewportAndEnvironment(nextV);
+            pluginRef.current?.setWizardStep('export');
+            return nextV;
+          });
+        }
+
         if (nextStep === 'simulation') {
           setRootEditMode(false);
           pluginRef.current?.setRootEditMode(false);
@@ -1070,8 +1261,12 @@ export function Mesh2HairWorkspace({
             pluginRef.current?.setGroomSculptConfig(nextSc);
             return nextSc;
           });
+          setExportPreviewEnabled(false);
+          setExportCompareSource(false);
           setViewport((v) => {
-            preSimBaseVisibilityRef.current = v.baseMeshVisibility;
+            if (!wasExportOrSim) {
+              preSimBaseVisibilityRef.current = v.baseMeshVisibility;
+            }
             const nextV: HairViewportSettings = {
               ...v,
               displayMode: 'converted',
@@ -1303,6 +1498,11 @@ export function Mesh2HairWorkspace({
       },
     });
     setConfig(nextCfg);
+    if (cpuRebuildTimerRef.current !== null) {
+      window.clearTimeout(cpuRebuildTimerRef.current);
+      cpuRebuildTimerRef.current = null;
+    }
+    setIsCpuRebuildPending(false);
     pluginRef.current?.updatePipelineConfig(nextCfg);
   }, [history]);
 
@@ -1382,11 +1582,268 @@ export function Mesh2HairWorkspace({
     (rawNext: GroomExportTransform) => {
       const sanitized = sanitizeGroomExportTransform(rawNext);
       setExportTransform(sanitized);
-      if (!exportPreviewEnabled && wizardStep === 'simulation' && stats) {
+      if (
+        !exportPreviewEnabled &&
+        (wizardStep === 'export' || wizardStep === 'simulation') &&
+        stats
+      ) {
         handleToggleExportPreview(true);
       }
     },
     [exportPreviewEnabled, handleToggleExportPreview, stats, wizardStep]
+  );
+
+  const handleRefreshTargetFit = useCallback(() => {
+    if (cpuRebuildTimerRef.current !== null) {
+      window.clearTimeout(cpuRebuildTimerRef.current);
+      cpuRebuildTimerRef.current = null;
+    }
+    setIsCpuRebuildPending(false);
+    const hairApi = pluginRef.current;
+    if (hairApi) {
+      hairApi.updatePipelineConfig(latestConfigRef.current, {
+        forceTrace: true,
+      });
+      setReferenceHeadSummary(hairApi.getReferenceHeadSummary());
+      setTopologyCompatibility(hairApi.getTopologyCompatibility());
+    }
+    engineRef.current?.frameModel();
+  }, []);
+
+  const handleUploadReferenceHeadFile = useCallback(
+    async (file: File) => {
+      const hairApi = pluginRef.current;
+      if (!hairApi) return;
+      setErrorMsg(null);
+      try {
+        if (cpuRebuildTimerRef.current !== null) {
+          window.clearTimeout(cpuRebuildTimerRef.current);
+          cpuRebuildTimerRef.current = null;
+          setIsCpuRebuildPending(false);
+          hairApi.updatePipelineConfig(latestConfigRef.current);
+        }
+        const refSummary = await hairApi.loadReferenceHeadFromFile(file);
+        setReferenceHeadSummary(refSummary);
+        setReferenceOverlayAdjustment(hairApi.getReferenceOverlayAdjustment());
+        setTopologyCompatibility(hairApi.getTopologyCompatibility());
+        if (!targetHeadSummary) {
+          setExportCompareSource(false);
+          hairApi.setReferenceOverlayVisible(true);
+          setReferenceOverlayVisible(true);
+        } else {
+          hairApi.setReferenceOverlayVisible(false);
+          setReferenceOverlayVisible(false);
+          if (wizardStep === 'export' && stats) {
+            handleToggleExportPreview(true);
+            engineRef.current?.frameModel();
+          }
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : t.app.errorLoadReferenceGlb
+        );
+      }
+    },
+    [
+      handleToggleExportPreview,
+      stats,
+      t.app.errorLoadReferenceGlb,
+      targetHeadSummary,
+      wizardStep,
+    ]
+  );
+
+  const handleClearReferenceHead = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    hairApi.clearReferenceHead();
+    setReferenceHeadSummary(null);
+    setReferenceOverlayVisible(false);
+    setTopologyCompatibility(hairApi.getTopologyCompatibility());
+  }, []);
+
+  const handleUseTargetAsReference = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    const refSummary = hairApi.useTargetHeadAsReference();
+    setReferenceHeadSummary(refSummary);
+    setReferenceOverlayAdjustment(hairApi.getReferenceOverlayAdjustment());
+    setTopologyCompatibility(hairApi.getTopologyCompatibility());
+    hairApi.setReferenceOverlayVisible(false);
+    setReferenceOverlayVisible(false);
+    if (wizardStep === 'export' && stats) {
+      handleToggleExportPreview(true);
+      engineRef.current?.frameModel();
+    }
+  }, [handleToggleExportPreview, stats, wizardStep]);
+
+  const handleUseReferenceAsTarget = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    const tgtSummary = hairApi.useReferenceHeadAsTarget();
+    if (!tgtSummary) return;
+    setTargetHeadSummary(tgtSummary);
+    setTargetFitLifecycle(
+      tgtSummary.scalpTriangleCount === 0 ? 'failedNoScalp' : 'idle'
+    );
+    setFailedTargetName(null);
+    setReferenceOverlayVisible(false);
+    setExportCompareSource(false);
+    setTopologyCompatibility(hairApi.getTopologyCompatibility());
+    if (wizardStep === 'export' && stats) {
+      handleToggleExportPreview(true);
+      engineRef.current?.frameModel();
+    }
+  }, [handleToggleExportPreview, stats, wizardStep]);
+
+  const handleToggleReferenceOverlay = useCallback((visible: boolean) => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    if (visible) {
+      setExportCompareSource(false);
+    }
+    hairApi.setReferenceOverlayVisible(visible);
+    setReferenceOverlayVisible(hairApi.isReferenceOverlayVisible());
+    engineRef.current?.frameModel();
+  }, []);
+
+  const handlePreviewReferenceOverlayAdjustment = useCallback(
+    (next: ReferenceOverlayAdjustment) => {
+      const clean = sanitizeReferenceOverlayAdjustment(next);
+      pluginRef.current?.previewReferenceOverlayAdjustment(clean);
+    },
+    []
+  );
+
+  const handleCommitReferenceOverlayAdjustment = useCallback(
+    (next: ReferenceOverlayAdjustment) => {
+      const hairApi = pluginRef.current;
+      if (!hairApi) return;
+      const clean = sanitizeReferenceOverlayAdjustment(next);
+      setReferenceOverlayAdjustment(clean);
+      const refSummary = hairApi.setReferenceOverlayAdjustment(clean);
+      setReferenceHeadSummary(refSummary);
+      setTopologyCompatibility(hairApi.getTopologyCompatibility());
+      history.commit(
+        (prev) => ({
+          ...prev,
+          pluginState: {
+            ...prev.pluginState,
+            referenceOverlayAdjustment: clean,
+          },
+        }),
+        'refOverlayAdj'
+      );
+    },
+    [history]
+  );
+
+  const handleSaveProjectJson = useCallback(() => {
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+    const doc = createProjectDocumentV1({
+      sourceModelName: stats?.modelName ?? 'model.glb',
+      activeExample,
+      activePreset,
+      config,
+      manualOverrides: hairApi.getManualOverridesSnapshot(),
+      exportDestination,
+      exportSpace,
+      exportFilter,
+      exportTransform,
+      targetImportFrame,
+      referenceOverlayAdjustment,
+      referenceAnchors: hairApi.getSerializedReferenceAnchors(),
+    });
+    const blob = new Blob([serializeProjectToJsonString(doc)], {
+      type: 'application/json',
+    });
+    triggerBlobDownload(blob, `${getCleanBaseName()}.mesh2hair.json`);
+  }, [
+    activeExample,
+    activePreset,
+    config,
+    exportDestination,
+    exportFilter,
+    exportSpace,
+    exportTransform,
+    getCleanBaseName,
+    referenceOverlayAdjustment,
+    stats?.modelName,
+    targetImportFrame,
+  ]);
+
+  const handleLoadProjectJsonFile = useCallback(
+    async (file: File) => {
+      const hairApi = pluginRef.current;
+      const engine = engineRef.current;
+      if (!hairApi || !engine) return;
+      setErrorMsg(null);
+      try {
+        const text = await file.text();
+        const proj = parseProjectFromJsonString(text);
+
+        if (
+          proj.activeExample &&
+          proj.activeExample !== activeExample &&
+          exampleModels[proj.activeExample]
+        ) {
+          hasInitiatedModelLoadRef.current = true;
+          setSplashOpen(false);
+          setActiveExample(proj.activeExample);
+          const ex = exampleModels[proj.activeExample];
+          await engine.loadModelFromUrl(ex.url, ex.name);
+        }
+
+        setActivePreset(proj.activePreset);
+        setConfig(proj.config);
+        setExportDestination(proj.exportDestination);
+        setExportSpace(proj.exportSpace);
+        setExportFilter(proj.exportFilter);
+        setExportTransform(proj.exportTransform);
+        setTargetImportFrame(proj.targetImportFrame);
+        hairApi.setTargetImportFrame(proj.targetImportFrame);
+        setReferenceOverlayAdjustment(proj.referenceOverlayAdjustment);
+
+        hairApi.updatePipelineConfig(proj.config, {
+          forceSegment: true,
+          forceTrace: true,
+        });
+        if (proj.manualOverrides) {
+          hairApi.applyManualOverridesSnapshot(
+            new Int8Array(proj.manualOverrides)
+          );
+        }
+        hairApi.setReferenceOverlayAdjustment(proj.referenceOverlayAdjustment);
+        if (proj.referenceAnchors) {
+          setReferenceHeadSummary(
+            hairApi.setSerializedReferenceAnchors(proj.referenceAnchors)
+          );
+        } else {
+          setReferenceHeadSummary(hairApi.getReferenceHeadSummary());
+        }
+        setTopologyCompatibility(hairApi.getTopologyCompatibility());
+
+        history.reset({
+          modelTransform: createIdentityTransform(),
+          pluginState: {
+            config: proj.config,
+            activePreset: proj.activePreset,
+            physics,
+            manualOverrides: proj.manualOverrides
+              ? new Int8Array(proj.manualOverrides)
+              : null,
+            sculptSnapshot: null,
+            referenceOverlayAdjustment: proj.referenceOverlayAdjustment,
+          },
+        });
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : t.app.errorLoadProjectJson
+        );
+      }
+    },
+    [activeExample, exampleModels, history, physics, t.app.errorLoadProjectJson]
   );
 
   const handleUploadTargetHeadFile = useCallback(
@@ -1394,14 +1851,45 @@ export function Mesh2HairWorkspace({
       const hairApi = pluginRef.current;
       if (!hairApi) return;
       setErrorMsg(null);
+      setTargetFitLifecycle('fitting');
+      setFailedTargetName(file.name);
+      setExportCompareSource(false);
+      setReferenceOverlayVisible(false);
+      hairApi.setReferenceOverlayVisible(false);
+
+      // Yield a paint tick so fitting progress renders before GLB parse + scalp BVH fitting
+      await new Promise<void>((resolve) =>
+        window.setTimeout(() => resolve(), 24)
+      );
+
       try {
+        if (cpuRebuildTimerRef.current !== null) {
+          window.clearTimeout(cpuRebuildTimerRef.current);
+          cpuRebuildTimerRef.current = null;
+          setIsCpuRebuildPending(false);
+          hairApi.updatePipelineConfig(latestConfigRef.current);
+        }
         const summary = await hairApi.loadTargetHeadFromFile(file);
         setTargetHeadSummary(summary);
+        setTopologyCompatibility(hairApi.getTopologyCompatibility());
         setExportPreviewShowTargetHead(true);
-        if (wizardStep === 'simulation' && stats) {
+        if (summary.scalpTriangleCount === 0) {
+          setTargetFitLifecycle('failedNoScalp');
+        } else {
+          setTargetFitLifecycle('idle');
+          setFailedTargetName(null);
+        }
+        if (
+          (wizardStep === 'export' || wizardStep === 'simulation') &&
+          stats
+        ) {
           handleToggleExportPreview(true);
         }
       } catch (err) {
+        hairApi.clearTargetHead();
+        setTargetHeadSummary(null);
+        setTopologyCompatibility(hairApi.getTopologyCompatibility());
+        setTargetFitLifecycle('failedParse');
         setErrorMsg(
           err instanceof Error ? err.message : t.app.errorLoadTargetGlb
         );
@@ -1411,16 +1899,61 @@ export function Mesh2HairWorkspace({
   );
 
   const handleClearTargetHead = useCallback(() => {
-    pluginRef.current?.clearTargetHead();
+    const hairApi = pluginRef.current;
+    hairApi?.clearTargetHead();
     setTargetHeadSummary(null);
+    setTopologyCompatibility(hairApi?.getTopologyCompatibility() ?? null);
+    setTargetFitLifecycle('idle');
+    setFailedTargetName(null);
+    setExportCompareSource(false);
   }, []);
+
+  const handleChangeTargetImportFrame = useCallback(
+    (nextFrame: TargetImportFrame) => {
+      setTargetImportFrame(nextFrame);
+      pluginRef.current?.setTargetImportFrame(nextFrame);
+    },
+    []
+  );
+
+  const handleExportCameraView = useCallback(
+    (view: 'front' | 'side' | 'back') => {
+      if (view === 'front') {
+        engineRef.current?.setCameraPreset('front');
+        return;
+      }
+      if (view === 'back') {
+        engineRef.current?.setCameraPreset('back');
+        return;
+      }
+      const nextPreset: CameraPreset =
+        cameraBasis.viewKey === 'right' ? 'left' : 'right';
+      engineRef.current?.setCameraPreset(nextPreset);
+    },
+    [cameraBasis.viewKey]
+  );
+
+  const handleFrameExportFit = useCallback(() => {
+    if (
+      !exportPreviewEnabled &&
+      (wizardStep === 'export' || wizardStep === 'simulation') &&
+      stats
+    ) {
+      handleToggleExportPreview(true);
+    }
+    engineRef.current?.frameModel();
+  }, [exportPreviewEnabled, handleToggleExportPreview, stats, wizardStep]);
 
   useEffect(() => {
     pluginRef.current?.setExportPreview({
       enabled:
-        wizardStep === 'simulation' && exportPreviewEnabled && Boolean(stats),
+        (wizardStep === 'export' || wizardStep === 'simulation') &&
+        exportPreviewEnabled &&
+        Boolean(stats),
       showGuides: exportPreviewShowGuides,
       showTargetHead: exportPreviewShowTargetHead,
+      compareSource: wizardStep === 'export' && exportCompareSource,
+      targetImportFrame,
       transform: exportTransform,
       filter: exportFilter,
     });
@@ -1429,10 +1962,55 @@ export function Mesh2HairWorkspace({
     exportPreviewEnabled,
     exportPreviewShowGuides,
     exportPreviewShowTargetHead,
+    exportCompareSource,
+    targetImportFrame,
     exportTransform,
     exportFilter,
     targetHeadSummary,
     stats,
+  ]);
+
+  // Auto-persist workspace project & reference LOD0 anchors to browser IndexedDB
+  useEffect(() => {
+    if (!hasRestoredWorkspaceRef.current) return;
+    const hairApi = pluginRef.current;
+    if (!hairApi) return;
+
+    const timer = window.setTimeout(() => {
+      const doc = createProjectDocumentV1({
+        sourceModelName: stats?.modelName ?? 'model.glb',
+        activeExample,
+        activePreset,
+        config,
+        manualOverrides: hairApi.getManualOverridesSnapshot(),
+        exportDestination,
+        exportSpace,
+        exportFilter,
+        exportTransform,
+        targetImportFrame,
+        referenceOverlayAdjustment,
+        referenceAnchors: hairApi.getSerializedReferenceAnchors(),
+      });
+      void saveWorkspaceProjectToIndexedDb({
+        project: doc,
+        referenceHeadGlbBytes: hairApi.getReferenceHeadBytes(),
+        referenceHeadName: referenceHeadSummary?.name ?? null,
+      });
+    }, 380);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeExample,
+    activePreset,
+    config,
+    exportDestination,
+    exportFilter,
+    exportSpace,
+    exportTransform,
+    referenceHeadSummary,
+    referenceOverlayAdjustment,
+    stats,
+    targetImportFrame,
   ]);
 
   const exportBoundsCm = useMemo(
@@ -1441,7 +2019,16 @@ export function Mesh2HairWorkspace({
         ? pluginRef.current?.getExportBoundsCm(exportFilter, exportTransform) ??
           null
         : null,
-    [stats, exportFilter, exportTransform, targetHeadSummary]
+    [
+      stats,
+      exportFilter,
+      exportTransform,
+      referenceHeadSummary,
+      referenceOverlayAdjustment,
+      topologyCompatibility,
+      targetHeadSummary,
+      targetImportFrame,
+    ]
   );
 
   const physicalExportMetrics = useMemo(
@@ -1456,12 +2043,93 @@ export function Mesh2HairWorkspace({
       stats,
       exportFilter,
       exportTransform,
+      referenceHeadSummary,
+      referenceOverlayAdjustment,
+      topologyCompatibility,
       targetHeadSummary,
+      targetImportFrame,
       config.geometry.strandWidth,
       config.geometry.facialStrandWidth,
+      config.geometry.physicalFiberDiameterMm,
       config.geometry.tipTaperPower,
     ]
   );
+
+  const { effectiveTargetFitStatus, targetFitFailureKind } = useMemo((): {
+    effectiveTargetFitStatus: TargetFitStatus;
+    targetFitFailureKind: TargetFitFailureKind;
+  } => {
+    if (targetFitLifecycle === 'fitting') {
+      return {
+        effectiveTargetFitStatus: 'fitting',
+        targetFitFailureKind: 'none',
+      };
+    }
+    if (targetFitLifecycle === 'failedParse') {
+      return {
+        effectiveTargetFitStatus: 'failed',
+        targetFitFailureKind: 'parse',
+      };
+    }
+    if (
+      targetFitLifecycle === 'failedNoScalp' ||
+      (targetHeadSummary && targetHeadSummary.scalpTriangleCount === 0)
+    ) {
+      return {
+        effectiveTargetFitStatus: 'failed',
+        targetFitFailureKind: 'noScalp',
+      };
+    }
+    if (!targetHeadSummary) {
+      return {
+        effectiveTargetFitStatus: 'unfitted',
+        targetFitFailureKind: 'none',
+      };
+    }
+    if (isCpuRebuildPending) {
+      return {
+        effectiveTargetFitStatus: 'stale',
+        targetFitFailureKind: 'none',
+      };
+    }
+    if (!referenceHeadSummary) {
+      return {
+        effectiveTargetFitStatus: 'failed',
+        targetFitFailureKind: 'missingReference',
+      };
+    }
+    if (topologyCompatibility && !topologyCompatibility.compatible) {
+      return {
+        effectiveTargetFitStatus: 'failed',
+        targetFitFailureKind: 'topologyMismatch',
+      };
+    }
+    if (
+      physicalExportMetrics &&
+      exportFilter.headHair &&
+      physicalExportMetrics.totalTargetScalpRoots > 0 &&
+      (physicalExportMetrics.fittedTargetRoots === 0 ||
+        (physicalExportMetrics.targetResiduals !== null &&
+          physicalExportMetrics.targetResiduals.p95AbsMm > 15))
+    ) {
+      return {
+        effectiveTargetFitStatus: 'failed',
+        targetFitFailureKind: 'highResidual',
+      };
+    }
+    return {
+      effectiveTargetFitStatus: 'fitted',
+      targetFitFailureKind: 'none',
+    };
+  }, [
+    exportFilter.headHair,
+    isCpuRebuildPending,
+    physicalExportMetrics,
+    referenceHeadSummary,
+    targetFitLifecycle,
+    targetHeadSummary,
+    topologyCompatibility,
+  ]);
 
   const handleExportGLB = useCallback(async () => {
     const hairApi = pluginRef.current;
@@ -1552,16 +2220,17 @@ export function Mesh2HairWorkspace({
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      // Direct Groom .ABC and Blender Bundle .ABC share the unified canonical UE5 Z-Up cm Groom contract
+      // Direct Groom .ABC and Blender .ZIP share the unified canonical UE5 Z-Up cm Groom contract
       const abcBlob = hairApi.exportGroomAlembic(
         'ue5MetaHumanCentimeters',
         exportFilter,
         exportTransform
       );
       const groupTag = getExportGroupSuffix();
+      const unfittedTag = targetHeadSummary ? '' : '-unfitted';
       triggerBlobDownload(
         abcBlob,
-        `${getCleanBaseName()}${groupTag}-ue5-groom.abc`
+        `${getCleanBaseName()}${groupTag}${unfittedTag}-ue5-groom.abc`
       );
     } catch (err) {
       setErrorMsg(
@@ -1574,44 +2243,23 @@ export function Mesh2HairWorkspace({
     getCleanBaseName,
     getExportGroupSuffix,
     t.app.errorExportAlembic,
+    targetHeadSummary,
   ]);
 
   const handleExportMetaHumanBundle = useCallback(() => {
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
-      const base = getCleanBaseName();
-      const groupTag = getExportGroupSuffix();
-      const jsonName = `${base}${groupTag}-groom-curves.json`;
-      const abcName = `${base}${groupTag}-metahuman-groom.abc`;
-      const pyTag = groupTag.replace(/-/g, '_');
-      const pyName = `import_${base}${pyTag}_to_metahuman.py`;
-
-      // Emit exact float32 UE5 Z-Up cm coordinates into the Bundle JSON; the generated Blender .PY
-      // constructs an upright Blender Hair Curves object (+Z Up, meters) and exports an identical UE5 .ABC.
-      const doc = hairApi.exportCurvesJSON(
-        'ue5MetaHumanCentimeters',
-        exportFilter,
-        exportTransform
-      );
-      const jsonBlob = new Blob([JSON.stringify(doc, null, 2)], {
-        type: 'application/json',
-      });
-      triggerBlobDownload(jsonBlob, jsonName);
-
-      const pyScript = hairApi.exportBlenderMetaHumanScript(
-        jsonName,
-        abcName,
+      // Deliver ONE real .zip archive containing matched <base>-groom-curves.json + import_<base>_to_metahuman.py
+      // so Chrome and other browsers never block a second automatic file download.
+      const zipResult = hairApi.exportBlenderMetaHumanZip({
         locale,
+        coordinateSpace: 'ue5MetaHumanCentimeters',
         exportFilter,
-        exportTransform
-      );
-      const pyBlob = new Blob([pyScript], {
-        type: 'text/x-python;charset=utf-8',
+        exportTransform,
+        unfittedLabel: targetHeadSummary === null,
       });
-      window.setTimeout(() => {
-        triggerBlobDownload(pyBlob, pyName);
-      }, 220);
+      triggerBlobDownload(zipResult.blob, zipResult.zipFilename);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : t.app.errorExportMetaHuman
@@ -1620,10 +2268,9 @@ export function Mesh2HairWorkspace({
   }, [
     exportFilter,
     exportTransform,
-    getCleanBaseName,
-    getExportGroupSuffix,
     locale,
     t.app.errorExportMetaHuman,
+    targetHeadSummary,
   ]);
 
   useEffect(() => {
@@ -1660,7 +2307,7 @@ export function Mesh2HairWorkspace({
         if (wizardStep === 'model') {
           handleSelectStep('semantics');
           handleSetRootEditMode(true);
-        } else if (wizardStep !== 'simulation') {
+        } else if (wizardStep !== 'simulation' && wizardStep !== 'export') {
           handleToggleRootEditMode();
         }
         return;
@@ -1691,13 +2338,16 @@ export function Mesh2HairWorkspace({
           handleSelectManipMode('orbit');
           handleUpdateBrush({ enabled: false });
           handleExitSculpt();
+          if (exportCompareSource) {
+            setExportCompareSource(false);
+          }
           break;
         case 'b':
           if (!stats) break;
           if (wizardStep === 'model') {
             handleSelectStep('semantics');
             handleUpdateBrush({ enabled: true });
-          } else if (wizardStep !== 'simulation') {
+          } else if (wizardStep !== 'simulation' && wizardStep !== 'export') {
             handleToggleBrushShortcut();
           }
           break;
@@ -1781,6 +2431,7 @@ export function Mesh2HairWorkspace({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    exportCompareSource,
     handleAddRootPoint,
     handleDeleteSelectedRootPoint,
     handleExitSculpt,
@@ -1807,9 +2458,14 @@ export function Mesh2HairWorkspace({
   ]);
 
   const isModelStep = wizardStep === 'model';
-  const isHairStep = wizardStep === 'shape' || wizardStep === 'simulation';
+  const isExportStep = wizardStep === 'export';
+  const isHairStep =
+    wizardStep === 'shape' ||
+    wizardStep === 'export' ||
+    wizardStep === 'simulation';
   const isPureResult =
     isHairStep &&
+    !exportCompareSource &&
     (viewport.displayMode === 'converted' ||
       viewport.displayMode === 'hairOnly') &&
     !viewport.showSemanticZones &&
@@ -1821,8 +2477,26 @@ export function Mesh2HairWorkspace({
       viewport.displayMode === 'split') &&
     viewport.baseMeshVisibility !== 'hidden';
 
-  // Plugin TopBar Center Tabs contributed to `@vibegameengine/studio-engine`
+  // PluginTopBar Center Tabs contributed to `@vibegameengine/studio-engine`
   const topBarTabs = useMemo<StudioTopBarTabItem[]>(() => {
+    if (isExportStep) {
+      return [
+        {
+          id: 'result',
+          label: t.topBar.result,
+          active: !exportCompareSource,
+          activeBorderClassName: 'border-[#f58220]',
+          onClick: () => setExportCompareSource(false),
+        },
+        {
+          id: 'compareSource',
+          label: t.sidebar.exportStep.compareSource,
+          active: exportCompareSource,
+          activeBorderClassName: 'border-[#f58220]',
+          onClick: () => setExportCompareSource((v) => !v),
+        },
+      ];
+    }
     const tabs: StudioTopBarTabItem[] = [];
     if (isHairStep) {
       tabs.push({
@@ -1884,13 +2558,16 @@ export function Mesh2HairWorkspace({
     });
     return tabs;
   }, [
+    exportCompareSource,
     handleSelectDisplayMode,
     handleToggleGrowthZone,
     handleToggleMacroLocks,
     handleToggleSemanticZones,
+    isExportStep,
     isHairStep,
     isModelStep,
     isPureResult,
+    t.sidebar.exportStep.compareSource,
     t.topBar,
     t.viewportPreview.semanticMap,
     viewport.displayMode,
@@ -1902,6 +2579,7 @@ export function Mesh2HairWorkspace({
 
   // Plugin Manipulator & Modal Tools contributed to `@vibegameengine/studio-engine` ToolRail
   const pluginManipTools = useMemo<StudioToolRailItem[]>(() => {
+    if (isExportStep) return [];
     const items: StudioToolRailItem[] = [];
     if (!isModelStep) {
       items.push({
@@ -1938,6 +2616,7 @@ export function Mesh2HairWorkspace({
     handleToggleBrushShortcut,
     handleToggleRootEditMode,
     handleToggleSculptShelf,
+    isExportStep,
     isHairStep,
     isModelStep,
     rootEditMode,
@@ -1949,6 +2628,7 @@ export function Mesh2HairWorkspace({
 
   // Plugin Diagnostic Overlay Toggles contributed to `@vibegameengine/studio-engine` ToolRail
   const pluginOverlayTools = useMemo<StudioToolRailItem[]>(() => {
+    if (isExportStep) return [];
     const items: StudioToolRailItem[] = [];
     if (!isModelStep) {
       items.push({
@@ -2012,6 +2692,7 @@ export function Mesh2HairWorkspace({
     handleToggleSplitCompare,
     handleUpdateViewport,
     isBaseMeshVisible,
+    isExportStep,
     isHairStep,
     isModelStep,
     t.toolRail,
@@ -2220,77 +2901,146 @@ export function Mesh2HairWorkspace({
     </svg>
   );
 
-  const topCenterHudSlot =
-    wizardStep !== 'model' ? (
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 select-none">
+  const topCenterHudSlot = isExportStep ? (
+    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 p-1 rounded-lg bg-[#191b21] border border-white/12 shadow-md select-none max-w-[calc(100%-24px)] overflow-x-auto">
+      <button
+        type="button"
+        onClick={() => handleExportCameraView('front')}
+        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          cameraBasis.viewKey === 'front'
+            ? 'bg-[#2c313d] text-white font-semibold'
+            : 'text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        {t.sidebar.exportStep.viewFront}
+      </button>
+      <button
+        type="button"
+        onClick={() => handleExportCameraView('side')}
+        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          cameraBasis.viewKey === 'right' || cameraBasis.viewKey === 'left'
+            ? 'bg-[#2c313d] text-white font-semibold'
+            : 'text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        {t.sidebar.exportStep.viewSide}
+      </button>
+      <button
+        type="button"
+        onClick={() => handleExportCameraView('back')}
+        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          cameraBasis.viewKey === 'back'
+            ? 'bg-[#2c313d] text-white font-semibold'
+            : 'text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        {t.sidebar.exportStep.viewBack}
+      </button>
+      <button
+        type="button"
+        onClick={handleFrameExportFit}
+        className="px-2.5 py-1 rounded-md text-xs font-medium text-[#c5cbd6] hover:bg-[#232730] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+      >
+        <Focus className="w-3.5 h-3.5 text-[#9aa1ae]" />
+        <span>{t.sidebar.exportStep.frameFit}</span>
+      </button>
+
+      <div className="w-px h-4 bg-white/10 mx-0.5 shrink-0" />
+
+      <button
+        type="button"
+        onClick={() => {
+          const next = !exportCompareSource;
+          if (next && referenceOverlayVisible) {
+            pluginRef.current?.setReferenceOverlayVisible(false);
+            setReferenceOverlayVisible(false);
+          }
+          setExportCompareSource(next);
+        }}
+        className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          exportCompareSource
+            ? 'bg-[#302216] border border-[#c86b1c] text-[#f58220] font-semibold'
+            : 'border border-transparent text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        <Eye className="w-3.5 h-3.5" />
+        <span>
+          {exportCompareSource
+            ? t.sidebar.exportStep.comparingSourceActive
+            : t.sidebar.exportStep.compareSource}
+        </span>
+      </button>
+    </div>
+  ) : wizardStep !== 'model' ? (
+    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 select-none">
+      <button
+        type="button"
+        onClick={handleToggleSemanticZones}
+        className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+          viewport.showSemanticZones
+            ? 'bg-[#212b38] border-[#60a5fa] text-white'
+            : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        <ScanFace className="w-3.5 h-3.5 text-[#60a5fa]" />
+        <span>{t.viewportPreview.semanticMap}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={handleToggleMacroLocks}
+        className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+          viewport.showMacroLocks
+            ? 'bg-[#36222c] border-[#d67a94] text-white'
+            : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        <Layers className="w-3.5 h-3.5 text-[#f08aa7]" />
+        <span>{t.viewportPreview.macroLocks}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={handleToggleGrowthZone}
+        className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
+          viewport.showGrowthZone
+            ? 'bg-[#1d322c] border-[#38d39f] text-white'
+            : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
+        }`}
+      >
+        <Sprout className="w-3.5 h-3.5 text-[#38d39f]" />
+        <span>{t.viewportPreview.growthRoots}</span>
+      </button>
+
+      {isHairStep && (
         <button
           type="button"
-          onClick={handleToggleSemanticZones}
+          onClick={handleToggleBaseReference}
           className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
-            viewport.showSemanticZones
-              ? 'bg-[#212b38] border-[#60a5fa] text-white'
+            isBaseMeshVisible
+              ? 'bg-[#2a241e] border-[#f58220] text-white'
               : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
           }`}
         >
-          <ScanFace className="w-3.5 h-3.5 text-[#60a5fa]" />
-          <span>{t.viewportPreview.semanticMap}</span>
+          {isBaseMeshVisible ? (
+            <>
+              <Eye className="w-3.5 h-3.5 text-[#f58220]" />
+              <span>{t.viewportPreview.hideMannequin}</span>
+            </>
+          ) : (
+            <>
+              <EyeOff className="w-3.5 h-3.5 text-[#9aa1ae]" />
+              <span>{t.viewportPreview.showFaceContour}</span>
+            </>
+          )}
         </button>
-
-        <button
-          type="button"
-          onClick={handleToggleMacroLocks}
-          className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
-            viewport.showMacroLocks
-              ? 'bg-[#36222c] border-[#d67a94] text-white'
-              : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5 text-[#f08aa7]" />
-          <span>{t.viewportPreview.macroLocks}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={handleToggleGrowthZone}
-          className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
-            viewport.showGrowthZone
-              ? 'bg-[#1d322c] border-[#38d39f] text-white'
-              : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
-          }`}
-        >
-          <Sprout className="w-3.5 h-3.5 text-[#38d39f]" />
-          <span>{t.viewportPreview.growthRoots}</span>
-        </button>
-
-        {isHairStep && (
-          <button
-            type="button"
-            onClick={handleToggleBaseReference}
-            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer shadow-md whitespace-nowrap ${
-              isBaseMeshVisible
-                ? 'bg-[#2a241e] border-[#f58220] text-white'
-                : 'bg-[#1a1c22]/90 border-white/12 text-[#c5cbd6] hover:bg-[#232730] hover:text-white'
-            }`}
-          >
-            {isBaseMeshVisible ? (
-              <>
-                <Eye className="w-3.5 h-3.5 text-[#f58220]" />
-                <span>{t.viewportPreview.hideMannequin}</span>
-              </>
-            ) : (
-              <>
-                <EyeOff className="w-3.5 h-3.5 text-[#9aa1ae]" />
-                <span>{t.viewportPreview.showFaceContour}</span>
-              </>
-            )}
-          </button>
-        )}
-      </div>
-    ) : null;
+      )}
+    </div>
+  ) : null;
 
   const bottomCenterHudSlot = (
     <>
-      {isHairStep && viewport.displayMode === 'split' && (
+      {isHairStep && !isExportStep && viewport.displayMode === 'split' && (
         <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-4 py-2.5 rounded-lg bg-[#17191e] border border-white/15 shadow-lg select-none">
           <span className="text-xs text-[#9aa1ae] whitespace-nowrap">
             {t.app.splitRawGlb}
@@ -2505,6 +3255,8 @@ export function Mesh2HairWorkspace({
       brush={brush}
       rootEditMode={rootEditMode}
       selectedRootIndex={selectedRootIndex}
+      exportDestination={exportDestination}
+      onChangeExportDestination={setExportDestination}
       exportSpace={exportSpace}
       exportFilter={exportFilter}
       activePreset={activePreset}
@@ -2536,20 +3288,54 @@ export function Mesh2HairWorkspace({
       onClearBrush={() => pluginRef.current?.clearBrushStrokes()}
       onLoadExample={handleLoadExample}
       onUploadFile={handleUploadFile}
+      onUploadReferenceHeadFile={handleUploadReferenceHeadFile}
+      onClearReferenceHead={handleClearReferenceHead}
+      onUseTargetAsReference={handleUseTargetAsReference}
+      onUseReferenceAsTarget={handleUseReferenceAsTarget}
+      onToggleReferenceOverlay={handleToggleReferenceOverlay}
+      onPreviewReferenceOverlayAdjustment={
+        handlePreviewReferenceOverlayAdjustment
+      }
+      onCommitReferenceOverlayAdjustment={
+        handleCommitReferenceOverlayAdjustment
+      }
+      onSaveProjectJson={handleSaveProjectJson}
+      onLoadProjectJsonFile={handleLoadProjectJsonFile}
       onUploadTargetHeadFile={handleUploadTargetHeadFile}
       onClearTargetHead={handleClearTargetHead}
+      onRefreshTargetFit={handleRefreshTargetFit}
+      onChangeTargetImportFrame={handleChangeTargetImportFrame}
       onChangeExportSpace={setExportSpace}
       onChangeExportFilter={setExportFilter}
       onChangeExportTransform={handleChangeExportTransform}
       onToggleExportPreview={handleToggleExportPreview}
       onToggleExportPreviewGuides={setExportPreviewShowGuides}
       onToggleExportPreviewTargetHead={setExportPreviewShowTargetHead}
+      exportCompareSource={exportCompareSource}
+      onToggleExportCompareSource={(next) => {
+        if (next && referenceOverlayVisible) {
+          pluginRef.current?.setReferenceOverlayVisible(false);
+          setReferenceOverlayVisible(false);
+        }
+        setExportCompareSource(next);
+      }}
+      activeCameraViewKey={cameraBasis.viewKey}
+      onSelectExportCameraView={handleExportCameraView}
+      onFrameExportFit={handleFrameExportFit}
       exportTransform={exportTransform}
       exportPreviewEnabled={exportPreviewEnabled}
       exportPreviewShowGuides={exportPreviewShowGuides}
       exportPreviewShowTargetHead={exportPreviewShowTargetHead}
       exportBoundsCm={exportBoundsCm}
+      referenceHeadSummary={referenceHeadSummary}
+      referenceOverlayVisible={referenceOverlayVisible}
+      referenceOverlayAdjustment={referenceOverlayAdjustment}
+      topologyCompatibility={topologyCompatibility}
       targetHeadSummary={targetHeadSummary}
+      targetFitStatus={effectiveTargetFitStatus}
+      targetFitFailureKind={targetFitFailureKind}
+      failedTargetName={failedTargetName}
+      targetImportFrame={targetImportFrame}
       physicalExportMetrics={physicalExportMetrics}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}

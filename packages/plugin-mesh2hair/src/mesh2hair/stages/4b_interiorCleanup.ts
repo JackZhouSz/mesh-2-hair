@@ -1178,6 +1178,45 @@ export function cleanInteriorMeshStrands(
   const segLengths = new Float32Array(segments);
   const vertAdjusted = new Uint8Array(P);
 
+  const airHitScratch = {
+    px: 0,
+    py: 0,
+    pz: 0,
+    pnx: 0,
+    pny: 1,
+    pnz: 0,
+    fgx: 0,
+    fgy: -1,
+    fgz: 0,
+    ftx: 0,
+    fty: -1,
+    ftz: 0,
+    cr: 0.3,
+    cg: 0.2,
+    cb: 0.15,
+    cavity: 0,
+    distSq: 0,
+    groupId: 0,
+  };
+
+  let hasDetachedHair = Boolean(
+    volume.cuffAnchors && volume.cuffAnchors.length > 0
+  );
+  if (!hasDetachedHair && volume.detachedHairMask) {
+    for (let t = 0; t < volume.detachedHairMask.length; t++) {
+      if (volume.detachedHairMask[t] === 1) {
+        hasDetachedHair = true;
+        break;
+      }
+    }
+  }
+  const minBridgeMidAirDist = Math.max(0.02, faceUnit * 0.085);
+  const minBridgeMidAirSq = minBridgeMidAirDist * minBridgeMidAirDist;
+  const maxBridgeLandSurfDist = Math.max(0.022, faceUnit * 0.095);
+  const maxBridgeLandSurfSq = maxBridgeLandSurfDist * maxBridgeLandSurfDist;
+  const minBridgeChordDist = Math.max(0.03, faceUnit * 0.12);
+  const minBridgeChordSq = minBridgeChordDist * minBridgeChordDist;
+
   let culledCount = 0;
 
   for (let sIdx = 0; sIdx < S; sIdx++) {
@@ -1198,6 +1237,120 @@ export function cleanInteriorMeshStrands(
       keepMask[sIdx] = 0;
       culledCount++;
       continue;
+    }
+
+    // 4A-2. Post-curl Rigid Cuff Waist Containment & Exterior Open-Air Neck Bridge Guard (`groupId === 0`)
+    if (groupId === 0) {
+      let cuffAdjusted = false;
+      if (volume.cuffAnchors && volume.cuffAnchors.length > 0) {
+        for (let p = 1; p < P; p++) {
+          const idx = base + p * 3;
+          const px = pos[idx];
+          const py = pos[idx + 1];
+          const pz = pos[idx + 2];
+          for (let ci = 0; ci < volume.cuffAnchors.length; ci++) {
+            const cuff = volume.cuffAnchors[ci];
+            if (py < cuff.minY - 0.0015 || py > cuff.maxY + 0.0015) continue;
+            const rcx = px - cuff.center[0];
+            const rcy = py - cuff.center[1];
+            const rcz = pz - cuff.center[2];
+            const axProj =
+              rcx * cuff.axis[0] + rcy * cuff.axis[1] + rcz * cuff.axis[2];
+            let radX = rcx - axProj * cuff.axis[0];
+            let radY = rcy - axProj * cuff.axis[1];
+            let radZ = rcz - axProj * cuff.axis[2];
+            const radDist = Math.hypot(radX, radY, radZ);
+            if (
+              radDist > cuff.innerRadius * 0.85 &&
+              radDist <= cuff.outerRadius * 1.32 + 0.008
+            ) {
+              const maxR = Math.max(0.0028, cuff.innerRadius * 0.83);
+              const sClamp = maxR / radDist;
+              pos[idx] = cuff.center[0] + axProj * cuff.axis[0] + radX * sClamp;
+              pos[idx + 1] =
+                cuff.center[1] + axProj * cuff.axis[1] + radY * sClamp;
+              pos[idx + 2] =
+                cuff.center[2] + axProj * cuff.axis[2] + radZ * sClamp;
+              cuffAdjusted = true;
+            }
+          }
+        }
+      }
+
+      if (hasDetachedHair && volume.isEmptyExteriorAirBetween) {
+        let bridgeCutP = -1;
+        for (let p = 1; p < P - 1; p++) {
+          const idxM = base + p * 3;
+          const mx = pos[idxM];
+          const my = pos[idxM + 1];
+          const mz = pos[idxM + 2];
+          // Check if interior point `p` is floating far out in open air away from any active hair surface
+          if (
+            volume.queryNearestSurface(mx, my, mz, airHitScratch, 0) &&
+            airHitScratch.distSq <= minBridgeMidAirSq
+          ) {
+            continue;
+          }
+          // Only treat as an open-air bridge if a downstream point `pLand > p` re-enters near an active hair surface across exterior air!
+          const pStart = Math.max(0, p - 2);
+          const sx0 = pos[base + pStart * 3];
+          const sy0 = pos[base + pStart * 3 + 1];
+          const sz0 = pos[base + pStart * 3 + 2];
+          let landedOnDistantMass = false;
+          for (let pLand = p + 1; pLand < P; pLand++) {
+            const lx = pos[base + pLand * 3];
+            const ly = pos[base + pLand * 3 + 1];
+            const lz = pos[base + pLand * 3 + 2];
+            const chordD2 =
+              (lx - sx0) * (lx - sx0) +
+              (ly - sy0) * (ly - sy0) +
+              (lz - sz0) * (lz - sz0);
+            if (chordD2 < minBridgeChordSq) continue;
+            if (
+              volume.queryNearestSurface(lx, ly, lz, airHitScratch, 0) &&
+              airHitScratch.distSq <= maxBridgeLandSurfSq &&
+              volume.isEmptyExteriorAirBetween(sx0, sy0, sz0, lx, ly, lz)
+            ) {
+              landedOnDistantMass = true;
+              break;
+            }
+          }
+          if (landedOnDistantMass) {
+            bridgeCutP = p;
+            break;
+          }
+        }
+
+        if (bridgeCutP > 0) {
+          if (bridgeCutP <= 3) {
+            keepMask[sIdx] = 0;
+            culledCount++;
+            continue;
+          }
+          // Smoothly resample valid prefix [0 .. bridgeCutP - 1] across all P points so zero open-air bridge remains
+          const validCount = bridgeCutP;
+          const prefixCopy = new Float32Array(validCount * 3);
+          prefixCopy.set(pos.subarray(base, base + validCount * 3));
+          for (let p = 1; p < P; p++) {
+            const u = (p / segments) * (validCount - 1);
+            const k0 = Math.min(validCount - 1, Math.floor(u));
+            const k1 = Math.min(validCount - 1, k0 + 1);
+            const f = u - k0;
+            const inv = 1 - f;
+            pos[base + p * 3] =
+              prefixCopy[k0 * 3] * inv + prefixCopy[k1 * 3] * f;
+            pos[base + p * 3 + 1] =
+              prefixCopy[k0 * 3 + 1] * inv + prefixCopy[k1 * 3 + 1] * f;
+            pos[base + p * 3 + 2] =
+              prefixCopy[k0 * 3 + 2] * inv + prefixCopy[k1 * 3 + 2] * f;
+          }
+          cuffAdjusted = true;
+        }
+      }
+
+      if (cuffAdjusted) {
+        recomputeStrandBishopFrame(cloud, sIdx);
+      }
     }
 
     let maxShaftPen = 0;

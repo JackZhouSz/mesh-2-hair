@@ -3,7 +3,10 @@ import {
   buildUnifiedGroomExportPayload,
 } from './groomExportContract';
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
-import type { TargetHeadSurface } from './targetFitting';
+import type {
+  TargetFitResidualReport,
+  TargetHeadSurface,
+} from './targetFitting';
 import type {
   AnalyzedSurface,
   GroomCoordinateSpace,
@@ -11,8 +14,10 @@ import type {
   GroomExportPresetId,
   GroomExportTransform,
   GroomGroupStrandCounts,
+  ReferenceRootAnchorSet,
   ResolvedGenerationMethod,
   SegmentedHairVolume,
+  TargetImportFrame,
   TracedStrandCloud,
 } from './types';
 
@@ -242,6 +247,11 @@ export interface SerializedHairCurveDocument {
     pivotZCm: number;
     axes: 'UE5_Z_UP_CM (+X Forward, +Y Right, +Z Up)';
     targetHeadName?: string;
+    referenceHeadName?: string;
+    referenceTopologyHash?: string;
+    transferMode?: 'lod0Barycentric' | 'heuristic' | 'unfitted';
+    targetImportFrame?: TargetImportFrame;
+    targetResiduals?: TargetFitResidualReport;
   };
   semantics?: {
     resolvedArchetype: string;
@@ -511,7 +521,10 @@ export function serializeStrandCloudToJSON(
   exportTransform?: Partial<GroomExportTransform> | null,
   options: {
     targetHead?: TargetHeadSurface | null;
+    referenceAnchors?: ReferenceRootAnchorSet | null;
+    targetImportFrame?: TargetImportFrame;
     facialStrandWidth?: number;
+    physicalFiberDiameterMm?: number;
     tipTaperPower?: number;
   } = {}
 ): SerializedHairCurveDocument {
@@ -522,10 +535,13 @@ export function serializeStrandCloudToJSON(
   const unified = buildUnifiedGroomExportPayload(cloud, {
     volume,
     targetHead: options.targetHead,
+    referenceAnchors: options.referenceAnchors,
+    targetImportFrame: options.targetImportFrame,
     allowedGroups,
     exportTransform: cleanTransform,
     baseStrandWidth,
     facialStrandWidth,
+    physicalFiberDiameterMm: options.physicalFiberDiameterMm,
     tipTaperPower,
   });
 
@@ -584,9 +600,9 @@ export function serializeStrandCloudToJSON(
           points[p * 3 + 2] = exactF32Number(set.previewPositions[p3 + 2]);
         }
 
-        colorsLinear[p * 3] = round6(set.rgb[p3]);
-        colorsLinear[p * 3 + 1] = round6(set.rgb[p3 + 1]);
-        colorsLinear[p * 3 + 2] = round6(set.rgb[p3 + 2]);
+        colorsLinear[p * 3] = exactF32Number(set.rgb[p3]);
+        colorsLinear[p * 3 + 1] = exactF32Number(set.rgb[p3 + 1]);
+        colorsLinear[p * 3 + 2] = exactF32Number(set.rgb[p3 + 2]);
       }
 
       const rootU = exactF32Number(set.uv[c * 2]);
@@ -654,7 +670,23 @@ export function serializeStrandCloudToJSON(
       pivotZCm: unified.pivotZCm,
       axes: 'UE5_Z_UP_CM (+X Forward, +Y Right, +Z Up)',
       ...(options.targetHead
-        ? { targetHeadName: options.targetHead.name }
+        ? {
+            targetHeadName: options.targetHead.name,
+            ...(options.referenceAnchors
+              ? {
+                  referenceHeadName: options.referenceAnchors.referenceName,
+                  referenceTopologyHash:
+                    options.referenceAnchors.referenceTopologyHash,
+                }
+              : {}),
+            ...(unified.metrics.transferMode
+              ? { transferMode: unified.metrics.transferMode }
+              : {}),
+            targetImportFrame: unified.targetImportFrame,
+            ...(unified.metrics.targetResiduals
+              ? { targetResiduals: unified.metrics.targetResiduals }
+              : {}),
+          }
         : {}),
     },
     semantics: volume
@@ -703,13 +735,17 @@ export function serializeStrandCloudToBlenderOBJ(
   sourceName = 'model',
   allowedGroups?: GroomExportFilter | readonly number[] | null,
   exportTransform?: Partial<GroomExportTransform> | null,
-  targetHead?: TargetHeadSurface | null
+  targetHead?: TargetHeadSurface | null,
+  targetImportFrame?: TargetImportFrame,
+  referenceAnchors?: ReferenceRootAnchorSet | null
 ): string {
   const { pointsPerStrand } = cloud;
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
   const unified = buildUnifiedGroomExportPayload(cloud, {
     volume,
     targetHead,
+    referenceAnchors,
+    targetImportFrame,
     allowedGroups,
     exportTransform: cleanTransform,
   });
@@ -795,11 +831,10 @@ export function serializeStrandCloudToBlenderOBJ(
  * - Keeps the imported Blender Hair Curves object **upright (`+Z` Up, meters, identity transform)** in the Blender scene.
  * - Preserves 100% of visible render curves (`groom_guide = 0`) PLUS separate simulation guide copies (`groom_guide = 1`).
  * - Writes UE5 Groom schema attributes (`groom_group_id` INT, `groom_guide` INT, `groom_width` POINT FLOAT in UE5 cm,
- *   per-point authored `groom_color` POINT FLOAT_COLOR, and `groom_root_uv` CURVE **FLOAT2**).
- * - Pre-compensates Blender's built-in `copy_yup_from_zup` during `bpy.ops.wm.alembic_export(global_scale=1.0)`
- *   inside a `try ... finally` block so the exported `.abc` writes canonical UE5 Z-Up centimeter coordinates
- *   `(+X Forward, +Y Right, +Z Up)` matching Direct `.ABC` across every single point, then immediately restores
- *   upright Blender Z-up meter positions on the Blender scene object.
+ *   per-point authored `groom_color` POINT **FLOAT_VECTOR** (`float3` RGB for UE 5.8), and `groom_root_uv` CURVE **FLOAT2**).
+ * - Pre-compensates Blender's built-in `copy_yup_from_zup` AND temporarily scales `points.radius` to centimeters (`pw_cm * 0.5`
+ *   so standard Alembic `.geom/width` matches Direct `.ABC` in cm) during `bpy.ops.wm.alembic_export(global_scale=1.0)`
+ *   inside a `try ... finally` block, then immediately restores upright Blender Z-up meter `position` and meter `radius`.
  */
 export function buildBlenderMetaHumanPythonScript(
   jsonFilename: string,
@@ -818,7 +853,7 @@ export function buildBlenderMetaHumanPythonScript(
 
   const headerDoc = isRu
     ? `Инструкция по запуску в Blender 3.6 / 4.x+:
-1. Положите этот скрипт и файл кривых "${jsonFilename}" в одну папку (или в Downloads).
+1. Распакуйте оба файла из архива .zip (этот скрипт и "${jsonFilename}") в одну папку (или в Downloads).
    В JSON записаны ВСЕ видимые кривые (\`groom_guide = 0\`) И отдельные копии направляющих (\`groom_guide = 1\`),
    с общим контрактом осей, физических диаметров и трансформом UE5: ${xfSummary}.
 2. ВАЖНО О ПРИВЯЗКЕ К МЕШУ:
@@ -828,10 +863,10 @@ export function buildBlenderMetaHumanPythonScript(
      \`groom_root_uv\` (\`FLOAT2\`): если в Mesh2Hair был загружен MetaHuman Target .GLB, корни и UV уже посажены на его скальп.
 3. Откройте вкладку Scripting в Blender -> Open -> выберите этот .py файл -> Run Script (Alt+P).
 4. Скрипт оставляет объект Blender Hair Curves вертикальным (+Z Up, метры), записывает атрибуты UE5 Groom
-   (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` POINT FLOAT в см, \`groom_color\` POINT FLOAT_COLOR,
-   \`groom_root_uv\` CURVE FLOAT2) и экспортирует "${abcFilename}" с точным совпадением всех координат с Direct .ABC.`
+   (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` POINT FLOAT в см, \`groom_color\` POINT FLOAT_VECTOR float3 RGB,
+   \`groom_root_uv\` CURVE FLOAT2), на время записи .abc переводит \`radius\` в см и затем восстанавливает метры в сцене.`
     : `How to run in Blender 3.6 / 4.x+:
-1. Place this script and "${jsonFilename}" in the same folder (or in Downloads).
+1. Extract both files from the .zip archive (this script and "${jsonFilename}") into the same folder (or Downloads).
    The JSON contains 100% of visible render curves (\`groom_guide = 0\`) PLUS separate guide copies (\`groom_guide = 1\`)
    under the unified UE5 Groom coordinate & physical width contract: ${xfSummary}.
 2. IMPORTANT — SURFACE REFERENCE vs. ACTUAL ROOT BINDING:
@@ -843,12 +878,12 @@ export function buildBlenderMetaHumanPythonScript(
 3. Open Blender's Scripting workspace -> Open -> select this .py file -> press Run Script (Alt+P).
 4. The script filters the selected export groups (${allowedGroupNames}), keeps the Blender Hair Curves object upright (+Z Up, meters),
    writes UE5 Groom attributes (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` POINT FLOAT in cm,
-   \`groom_color\` POINT FLOAT_COLOR, \`groom_root_uv\` CURVE FLOAT2), deselects scene meshes,
-   and exports curves-only Alembic "${abcFilename}" bit-aligned with Direct .ABC.`;
+   \`groom_color\` POINT FLOAT_VECTOR float3 RGB for UE 5.8, \`groom_root_uv\` CURVE FLOAT2), scales \`radius\` to cm only during
+   Alembic write (restoring meter radius afterward), deselects scene meshes, and exports "${abcFilename}" aligned with Direct .ABC.`;
 
   const notFoundMsg = isRu
-    ? `Не найден файл {JSON_FILENAME}. Положите его в одну папку с .blend файлом или в Загрузки (Downloads).`
-    : `File {JSON_FILENAME} not found. Place it next to the .blend file or in Downloads.`;
+    ? `Не найден файл {JSON_FILENAME}. Распакуйте оба файла из .zip в одну папку или положите рядом с .blend / в Загрузки (Downloads).`
+    : `File {JSON_FILENAME} not found. Extract both files from the .zip archive into the same folder, or place it next to the .blend file / in Downloads.`;
   const emptyMsg = isRu
     ? 'Mesh2Hair: нет прядей для выбранного фильтра групп экспорта.'
     : 'Mesh2Hair: no strands matched ALLOWED_GROOM_GROUPS.';
@@ -868,6 +903,7 @@ ${headerDoc}
 import bpy
 import json
 import os
+import sys
 
 JSON_FILENAME = ${JSON.stringify(jsonFilename)}
 ABC_FILENAME = ${JSON.stringify(abcFilename)}
@@ -877,15 +913,116 @@ CREATE_UNIFIED_GROOM_FOR_UE5 = True
 ASSIGN_ACTIVE_MESH_SURFACE_REF = True
 
 
+def _safe_abspath(raw_path):
+    if not raw_path:
+        return ""
+    s = str(raw_path)
+    try:
+        bpy_path = getattr(bpy, "path", None)
+        if bpy_path is not None and s.startswith("//"):
+            s = bpy_path.abspath(s)
+    except Exception:
+        pass
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def _resolve_blender_context_handles():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        wms = getattr(bpy.data, "window_managers", None)
+        if wms is not None and len(wms) > 0:
+            wm = wms[0]
+    win = getattr(bpy.context, "window", None)
+    if win is None and wm is not None:
+        wins = getattr(wm, "windows", None)
+        if wins is not None and len(wins) > 0:
+            win = wins[0]
+    scene = getattr(bpy.context, "scene", None)
+    if scene is None and win is not None:
+        scene = getattr(win, "scene", None)
+    if scene is None:
+        scenes = getattr(bpy.data, "scenes", None)
+        if scenes is not None and len(scenes) > 0:
+            scene = scenes[0]
+    view_layer = getattr(bpy.context, "view_layer", None)
+    if view_layer is None and win is not None:
+        view_layer = getattr(win, "view_layer", None)
+    if view_layer is None and scene is not None:
+        vls = getattr(scene, "view_layers", None)
+        if vls is not None and len(vls) > 0:
+            view_layer = vls[0]
+    collection = getattr(bpy.context, "collection", None)
+    if collection is None and scene is not None:
+        collection = getattr(scene, "collection", None)
+    return wm, win, scene, view_layer, collection
+
+
 def resolve_input_json_path():
     candidates = []
-    for txt in bpy.data.texts:
-        if txt.filepath:
-            candidates.append(os.path.join(os.path.dirname(bpy.path.abspath(txt.filepath)), JSON_FILENAME))
-    if bpy.data.filepath:
-        candidates.append(os.path.join(os.path.dirname(bpy.path.abspath(bpy.data.filepath)), JSON_FILENAME))
+
+    # 1. Resolve adjacent JSON via __file__ first (works identically for CLI blender --python and Scripting tab)
+    script_file = globals().get("__file__")
+    if script_file:
+        try:
+            abs_script = _safe_abspath(script_file)
+            if abs_script:
+                candidates.append(os.path.join(os.path.dirname(abs_script), JSON_FILENAME))
+                real_script = os.path.realpath(abs_script)
+                if real_script:
+                    candidates.append(os.path.join(os.path.dirname(real_script), JSON_FILENAME))
+        except Exception:
+            pass
+
+    # 2. Scan sys.argv for --python / -P script path when run from CLI
+    try:
+        argv = list(getattr(sys, "argv", []) or [])
+        for idx, arg in enumerate(argv):
+            if arg in ("--python", "-P") and idx + 1 < len(argv):
+                cli_script = _safe_abspath(argv[idx + 1])
+                if cli_script:
+                    candidates.append(os.path.join(os.path.dirname(cli_script), JSON_FILENAME))
+            elif isinstance(arg, str) and arg.lower().endswith(".py"):
+                cli_script = _safe_abspath(arg)
+                if cli_script:
+                    candidates.append(os.path.join(os.path.dirname(cli_script), JSON_FILENAME))
+    except Exception:
+        pass
+
+    # 3. Interactive Blender Text Editor / loaded text blocks / saved .blend directory
+    try:
+        space = getattr(bpy.context, "space_data", None)
+        active_text = getattr(space, "text", None) if space is not None else None
+        if active_text is not None and getattr(active_text, "filepath", ""):
+            candidates.append(os.path.join(os.path.dirname(_safe_abspath(active_text.filepath)), JSON_FILENAME))
+    except Exception:
+        pass
+
+    try:
+        for txt in getattr(bpy.data, "texts", []) or []:
+            if getattr(txt, "filepath", ""):
+                candidates.append(os.path.join(os.path.dirname(_safe_abspath(txt.filepath)), JSON_FILENAME))
+    except Exception:
+        pass
+
+    try:
+        blend_fp = getattr(bpy.data, "filepath", "")
+        if blend_fp:
+            candidates.append(os.path.join(os.path.dirname(_safe_abspath(blend_fp)), JSON_FILENAME))
+    except Exception:
+        pass
+
+    # 4. Current working directory and user Downloads fallback
+    try:
+        candidates.append(os.path.join(os.getcwd(), JSON_FILENAME))
+    except Exception:
+        pass
     candidates.append(os.path.join(os.path.expanduser("~"), "Downloads", JSON_FILENAME))
+
+    seen = set()
     for path in candidates:
+        if not path or path in seen:
+            continue
+        seen.add(path)
         if os.path.isfile(path):
             return path
     raise FileNotFoundError(
@@ -893,7 +1030,7 @@ def resolve_input_json_path():
     )
 
 
-def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_to_m):
+def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_to_m, target_import_frame=None):
     """
     Returns:
       - upright_bl_m: (bl_x, bl_y, bl_z) upright in Blender Z-Up meters (+X char-left, -Y forward, +Z up)
@@ -907,6 +1044,11 @@ def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_t
         return (bl_x, bl_y, bl_z), (-bl_y * 100.0, -bl_x * 100.0, bl_z * 100.0)
     # threeYUpNormalized / glTF Y-up (+X char-left, +Y up, +Z forward)
     scale_m = unit_to_m if unit_to_m > 0.0 else 1.0
+    if target_import_frame == "ue5InterchangeXZY":
+        ue_x = px * scale_m * 100.0
+        ue_y = pz * scale_m * 100.0
+        ue_z = py * scale_m * 100.0
+        return (-ue_y * 0.01, -ue_x * 0.01, ue_z * 0.01), (ue_x, ue_y, ue_z)
     bl_x = px * scale_m
     bl_y = -pz * scale_m
     bl_z = py * scale_m
@@ -924,7 +1066,7 @@ def resolve_root_width_cm(entry, coord_space, unit_to_m):
     return raw_w * (unit_to_m if unit_to_m > 0.0 else 1.0) * 100.0
 
 
-def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, unit_to_m, doc_taper_power=0.68, target_head_obj=None):
+def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, unit_to_m, doc_taper_power=0.68, target_head_obj=None, target_import_frame=None):
     curve_data = bpy.data.hair_curves.new(name=obj_name)
     strand_count = len(entries)
     curve_data.add_curves([pts_per_strand] * strand_count)
@@ -932,8 +1074,10 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
     upright_bl_co = []
     abc_precomp_co = []
     flat_radius_m = []
+    abc_radius_cm = []
     flat_width_cm = []
-    flat_point_colors = []
+    flat_point_rgb = []
+    abc_precomp_rgb = []
     group_ids = []
     guide_flags = []
     root_uvs = []
@@ -954,6 +1098,7 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
                 float(pts[i3 + 2]),
                 coord_space,
                 unit_to_m,
+                target_import_frame=target_import_frame,
             )
             upright_bl_co.extend([bl_x, bl_y, bl_z])
             # Blender's C++ AbcCurveWriter applies copy_yup_from_zup(x, y, z) -> (x, z, -y).
@@ -965,6 +1110,9 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
             pw_cm = root_w_cm * taper
             flat_width_cm.append(pw_cm)
             flat_radius_m.append(pw_cm * 0.005)
+            # Blender's C++ AbcCurveWriter writes standard Alembic widths = 2.0 * radius (at global_scale=1.0).
+            # Temporarily setting radius = pw_cm * 0.5 during .abc write emits widths = pw_cm (cm), matching Direct .ABC!
+            abc_radius_cm.append(pw_cm * 0.5)
 
             if has_pt_cols:
                 cr = max(0.0, min(1.0, float(pt_cols[i3])))
@@ -974,7 +1122,10 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
                 cr = max(0.0, min(1.0, float(root_col[0])))
                 cg = max(0.0, min(1.0, float(root_col[1])))
                 cb = max(0.0, min(1.0, float(root_col[2])))
-            flat_point_colors.extend([cr, cg, cb, 1.0])
+            flat_point_rgb.extend([cr, cg, cb])
+            # Blender's C++ AbcCurveWriter applies copy_yup_from_zup(vx, vy, vz) -> (vx, vz, -vy) to FLOAT_VECTOR attributes,
+            # which otherwise turns (R, G, B) into (R, B, -G). Temporarily encoding (R, -B, G) during .abc write emits (R, G, B)!
+            abc_precomp_rgb.extend([cr, -cb, cg])
 
         group_ids.append(int(s.get("groom_group_id", 0)))
         guide_flags.append(int(s.get("groom_guide", 0)))
@@ -998,21 +1149,24 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, uni
     attr_width = curve_data.attributes.new(name="groom_width", type="FLOAT", domain="POINT")
     attr_width.data.foreach_set("value", flat_width_cm)
 
-    attr_col = curve_data.attributes.new(name="groom_color", type="FLOAT_COLOR", domain="POINT")
-    attr_col.data.foreach_set("color", flat_point_colors)
+    # 3-component float3 RGB attribute on POINT domain (UE 5.8 Groom importer expects point float3 RGB)
+    attr_col = curve_data.attributes.new(name="groom_color", type="FLOAT_VECTOR", domain="POINT")
+    attr_col.data.foreach_set("vector", flat_point_rgb)
 
     obj = bpy.data.objects.new(obj_name, curve_data)
-    bpy.context.collection.objects.link(obj)
+    _, _, _, _, target_collection = _resolve_blender_context_handles()
+    if target_collection is not None:
+        target_collection.objects.link(obj)
 
-    if target_head_obj is not None and target_head_obj.type == "MESH":
+    if target_head_obj is not None and getattr(target_head_obj, "type", None) == "MESH":
         # Metadata reference ONLY: sets curve_data.surface and active UV map name.
         # Does NOT snap/reproject 3D root positions or overwrite groom_root_uv.
         curve_data.surface = target_head_obj
-        if target_head_obj.data.uv_layers:
+        if getattr(target_head_obj.data, "uv_layers", None):
             active_uv = target_head_obj.data.uv_layers.active or target_head_obj.data.uv_layers[0]
             curve_data.surface_uv_map = active_uv.name
 
-    return obj, upright_bl_co, abc_precomp_co
+    return obj, upright_bl_co, abc_precomp_co, flat_radius_m, abc_radius_cm, flat_point_rgb, abc_precomp_rgb
 
 
 def main():
@@ -1038,20 +1192,27 @@ def main():
     render_count = len(strands) - guide_count
 
     xf_doc = doc.get("exportTransform") or {}
+    target_import_frame = xf_doc.get("targetImportFrame")
     xf_info = f"scale={xf_doc.get('scale', 1.0)}x, offsetCm={xf_doc.get('offsetCm', [0, 0, 0])}"
 
-    if bpy.context.active_object is not None and bpy.context.mode != "OBJECT":
+    _, win, scene, view_layer, _ = _resolve_blender_context_handles()
+    active_obj = getattr(bpy.context, "active_object", None)
+    if active_obj is None and view_layer is not None:
+        active_obj = getattr(view_layer.objects, "active", None)
+    cur_mode = getattr(bpy.context, "mode", "OBJECT")
+
+    if active_obj is not None and cur_mode != "OBJECT":
         try:
             bpy.ops.object.mode_set(mode="OBJECT")
-        except RuntimeError:
+        except Exception:
             pass
 
     target_head = (
-        bpy.context.active_object
+        active_obj
         if (
             ASSIGN_ACTIVE_MESH_SURFACE_REF
-            and bpy.context.active_object is not None
-            and bpy.context.active_object.type == "MESH"
+            and active_obj is not None
+            and getattr(active_obj, "type", None) == "MESH"
         )
         else None
     )
@@ -1066,6 +1227,7 @@ def main():
             unit_to_m=unit_to_m,
             doc_taper_power=doc_taper_power,
             target_head_obj=target_head,
+            target_import_frame=target_import_frame,
         )
         created_records.append(rec)
     else:
@@ -1083,38 +1245,90 @@ def main():
                 unit_to_m=unit_to_m,
                 doc_taper_power=doc_taper_power,
                 target_head_obj=target_head,
+                target_import_frame=target_import_frame,
             )
             created_records.append(rec)
 
-    for existing_obj in bpy.context.view_layer.objects:
-        existing_obj.select_set(False)
-    for obj, _, _ in created_records:
-        obj.select_set(True)
-    bpy.context.view_layer.objects.active = created_records[0][0]
+    created_objs = [rec[0] for rec in created_records]
+    if view_layer is not None:
+        for existing_obj in view_layer.objects:
+            try:
+                existing_obj.select_set(False, view_layer=view_layer)
+            except TypeError:
+                existing_obj.select_set(False)
+            except Exception:
+                pass
+        for obj in created_objs:
+            try:
+                obj.select_set(True, view_layer=view_layer)
+            except TypeError:
+                obj.select_set(True)
+            except Exception:
+                pass
+        view_layer.objects.active = created_objs[0]
 
     print(f${JSON.stringify(importedMsg)})
 
     if EXPORT_ALEMBIC_AUTOMATICALLY:
         abc_path = os.path.join(os.path.dirname(json_path), ABC_FILENAME)
+        export_kwargs = {
+            "filepath": abc_path,
+            "selected": True,
+            "curves_as_mesh": False,
+            "export_hair": True,
+            "export_custom_properties": True,
+            "global_scale": 1.0,
+        }
         try:
-            for obj, _, abc_co in created_records:
+            rna_props = bpy.ops.wm.alembic_export.get_rna_type().properties
+            valid_keys = {p.identifier for p in rna_props}
+            export_kwargs = {k: v for k, v in export_kwargs.items() if k in valid_keys}
+            if "start" in valid_keys and "end" in valid_keys:
+                cur_frame = int(getattr(scene, "frame_current", 1)) if scene is not None else 1
+                export_kwargs["start"] = cur_frame
+                export_kwargs["end"] = cur_frame
+        except Exception:
+            pass
+
+        try:
+            for obj, _, abc_co, _, abc_rad_cm, _, abc_rgb in created_records:
                 obj.data.points.foreach_set("position", abc_co)
+                obj.data.points.foreach_set("radius", abc_rad_cm)
+                col_attr = obj.data.attributes.get("groom_color")
+                if col_attr is not None:
+                    col_attr.data.foreach_set("vector", abc_rgb)
                 obj.data.update_tag()
-            bpy.context.view_layer.update()
-            bpy.ops.wm.alembic_export(
-                filepath=abc_path,
-                selected=True,
-                curves_as_mesh=False,
-                export_hair=True,
-                export_custom_properties=True,
-                global_scale=1.0,
-            )
+            if view_layer is not None:
+                view_layer.update()
+
+            if hasattr(bpy.context, "temp_override"):
+                override_kwargs = {
+                    "selected_objects": created_objs,
+                    "active_object": created_objs[0],
+                }
+                if win is not None:
+                    override_kwargs["window"] = win
+                    if getattr(win, "screen", None) is not None:
+                        override_kwargs["screen"] = win.screen
+                if scene is not None:
+                    override_kwargs["scene"] = scene
+                if view_layer is not None:
+                    override_kwargs["view_layer"] = view_layer
+                with bpy.context.temp_override(**override_kwargs):
+                    bpy.ops.wm.alembic_export(**export_kwargs)
+            else:
+                bpy.ops.wm.alembic_export(**export_kwargs)
         finally:
-            # Always restore upright Z-Up meter coordinates on the Blender Hair Curves scene object
-            for obj, upright_co, _ in created_records:
+            # Always restore upright Z-Up meter coordinates, meter radius, and clean Blender (R, G, B) groom_color
+            for obj, upright_co, _, upright_rad_m, _, upright_rgb, _ in created_records:
                 obj.data.points.foreach_set("position", upright_co)
+                obj.data.points.foreach_set("radius", upright_rad_m)
+                col_attr = obj.data.attributes.get("groom_color")
+                if col_attr is not None:
+                    col_attr.data.foreach_set("vector", upright_rgb)
                 obj.data.update_tag()
-            bpy.context.view_layer.update()
+            if view_layer is not None:
+                view_layer.update()
         print(f${JSON.stringify(exportedMsg)})
 
 
@@ -1122,3 +1336,63 @@ if __name__ == "__main__":
     main()
 `;
 }
+
+export interface BlenderBundleFileNames {
+  zipFilename: string;
+  jsonFilename: string;
+  pyFilename: string;
+  abcFilename: string;
+}
+
+/**
+ * Resolves matched relative filenames for a single-ZIP Blender + MetaHuman curves bundle.
+ */
+export function resolveBlenderBundleFilenames(
+  rawModelName: string,
+  allowedGroups?: GroomExportFilter | readonly number[] | null,
+  unfittedLabel = false
+): BlenderBundleFileNames {
+  const cleanBase =
+    rawModelName.replace(/\.(glb|gltf)$/i, '').trim() || 'model';
+  const pyBase = cleanBase.replace(/[^a-zA-Z0-9_]/g, '_') || 'model';
+
+  const groupIds = resolveExportGroupIdList(allowedGroups);
+  const isScalpOnly = groupIds.length === 1 && groupIds[0] === 0;
+  const isFacialOnly =
+    groupIds.length === 4 &&
+    groupIds[0] === 1 &&
+    groupIds[1] === 2 &&
+    groupIds[2] === 3 &&
+    groupIds[3] === 4;
+  const isAllHair = groupIds.length === 5;
+
+  const groupTag = isScalpOnly
+    ? '-scalp'
+    : isFacialOnly
+      ? '-facial'
+      : isAllHair
+        ? ''
+        : '-custom';
+  const pyGroupTag = isScalpOnly
+    ? '_scalp'
+    : isFacialOnly
+      ? '_facial'
+      : isAllHair
+        ? ''
+        : '_custom';
+  const fitTag = unfittedLabel ? '-unfitted' : '';
+  const pyFitTag = unfittedLabel ? '_unfitted' : '';
+
+  const jsonFilename = `${cleanBase}${groupTag}${fitTag}-groom-curves.json`;
+  const abcFilename = `${cleanBase}${groupTag}${fitTag}_MetaHuman_Groom.abc`;
+  const pyFilename = `import_${pyBase}${pyGroupTag}${pyFitTag}_to_metahuman.py`;
+  const zipFilename = `${cleanBase}${groupTag}${fitTag}-blender-groom.zip`;
+
+  return {
+    zipFilename,
+    jsonFilename,
+    pyFilename,
+    abcFilename,
+  };
+}
+

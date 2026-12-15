@@ -69,6 +69,13 @@ interface MasterClumpGuide {
   surfRootX: number;
   surfRootY: number;
   surfRootZ: number;
+  rootPnx: number;
+  rootPny: number;
+  rootPnz: number;
+  initFlowX: number;
+  initFlowY: number;
+  initFlowZ: number;
+  isDetached: boolean;
   /** Length: pointsPerStrand * 3 */
   pts: Float32Array;
   phase: number;
@@ -689,10 +696,27 @@ function expandMacroLockStrands(
   const scalpBedBoost: number[] = [];
   const cellSumRawW = new Float64Array(SCALP_CELLS);
 
+  let totalGroup0Area = 0;
+  let detachedGroup0Area = 0;
+  for (let i = 0; i < activeSampleIndices.length; i++) {
+    if (sampleGroupIds[i] !== 0) continue;
+    const tIdx = activeSampleIndices[i];
+    const a = samples[tIdx].area;
+    totalGroup0Area += a;
+    if (volume.detachedHairMask && volume.detachedHairMask[tIdx] === 1) {
+      detachedGroup0Area += a;
+    }
+  }
+  const detachedScalpAreaShare =
+    totalGroup0Area > 1e-9 ? detachedGroup0Area / totalGroup0Area : 0;
+
   if (!isCustomRootPoints) {
     for (let i = 0; i < activeSampleIndices.length; i++) {
       if (sampleGroupIds[i] !== 0) continue;
       const tIdx = activeSampleIndices[i];
+      if (volume.detachedHairMask && volume.detachedHairMask[tIdx] === 1) {
+        continue;
+      }
       const tri = samples[tIdx];
       if (tri.area < 1e-9 || tri.py < lowerHairlineFloorY) continue;
 
@@ -747,7 +771,7 @@ function expandMacroLockStrands(
       const sphereShrink = clamp((rInner / rOuter) * (rInner / rOuter), 0.3, 1.15);
       const rawProjArea = tri.area * cosTilt * sphereShrink;
 
-      // Boost upper crown/parting & supra-auricular temple dome slightly so convex crown & ear arches stay lush
+      // Boost upper crown/parting & supra-auricular temple dome so convex crown, temples & ear arches stay lush
       let regBoost = 1.0;
       if (iry >= foreheadHairlineY - faceUnit * 0.06) {
         regBoost = 1.32;
@@ -756,7 +780,7 @@ function expandMacroLockStrands(
         iry >= earCy - earRy * 0.45 &&
         irz >= earCz - earRz * 1.65
       ) {
-        regBoost = 1.24;
+        regBoost = isShortHaircut ? 1.58 : 1.28;
       }
 
       const az = Math.atan2(irx - cranCx, irz - cranCz);
@@ -800,7 +824,7 @@ function expandMacroLockStrands(
     // 78% uniformized 2D spherical dermal cell density + 22% natural projected triangle area
     const cellNormShare =
       (scalpBedRawW[idx] / Math.max(1e-10, cellSumRawW[c])) * targetCellArea;
-    const uniBlend = isShortHaircut ? 0.36 : 0.78;
+    const uniBlend = isShortHaircut ? 0.52 : 0.78;
     const w =
       (uniBlend * cellNormShare + (1 - uniBlend) * scalpBedRawW[idx]) *
       scalpBedBoost[idx];
@@ -809,11 +833,16 @@ function expandMacroLockStrands(
   }
   const hasFullScalpBed = scalpBedPos.length > 0 && scalpBedTotalW > 1e-8;
 
-  // 3. Split `macroStrandBudget` into Hero Lock-Core Quota (sculpted tufts, guides + free ribbons) & 2D Full-Scalp Follicle Bed Quota
+  // 3. Split `macroStrandBudget` into Hero Lock-Core Quota (sculpted 3D tufts, guides, detached braids/brush + free ribbons) & 2D Full-Scalp Follicle Bed Quota
+  const baseLongHeroShare = clamp(
+    0.25 + detachedScalpAreaShare * 0.74,
+    0.25,
+    0.68
+  );
   const heroShare = hasFullScalpBed
     ? isShortHaircut
-      ? 0.64
-      : 0.25
+      ? 0.52
+      : baseLongHeroShare
     : 1.0;
   const heroBudget = hasFullScalpBed
     ? clamp(
@@ -829,9 +858,16 @@ function expandMacroLockStrands(
   for (let i = 0; i < lockCount; i++) {
     const lk = locks[i];
     const lenBoost = 0.78 + 0.22 * Math.min(1.45, lk.arcLength / 0.42);
-    // Give free-hanging stylized S-locks (e.g. anterior cheek tendrils with few scalp stations) 2.8x hero share
-    const freeRibbonBoost =
-      hasFullScalpBed && lockSupportedCount[i] <= 4 ? 2.8 : 1.0;
+    // Boost free-hanging stylized S-locks and detached tubular braid/brush locks so lower plaits & 3D brushes receive rich fiber density
+    const isDetachedLock =
+      detachedScalpAreaShare > 0.02 &&
+      lk.stationScalpWeights[0] <= 0 &&
+      lockSupportedCount[i] === 0;
+    const freeRibbonBoost = isDetachedLock
+      ? 3.35
+      : hasFullScalpBed && lockSupportedCount[i] <= 4
+        ? 2.8
+        : 1.0;
     let protrusionBoost = 1.0;
     if (isShortHaircut) {
       let sumProt = 0;
@@ -909,11 +945,8 @@ function expandMacroLockStrands(
       const lk = locks[lid];
       const rPos = lk.stationRootPositions;
       for (let s = 0; s < lk.stationCount; s++) {
-        // Never index free-hanging lower jaw/neck/chest stations as cranial scalp follicle targets!
-        if (
-          lk.stationScalpWeights[s] <= 0 &&
-          (s > 2 || lk.spinePositions[s * 3 + 1] < chinY)
-        ) {
+        // Never index detached braid/brush or free-hanging lower stations as cranial scalp follicle targets!
+        if (lk.stationScalpWeights[s] <= 0) {
           continue;
         }
         const gIdx = lid * maxStCount + s;
@@ -961,6 +994,10 @@ function expandMacroLockStrands(
     let vBase: number;
     let isInnerFill = false;
 
+    const isDetachedTubularLock =
+      detachedScalpAreaShare > 0.02 && lockSupportedCount[l] <= 2;
+    let isCoreVolumeFiber = false;
+
     const diskTheta = rng() * Math.PI * 2;
     const diskRad = Math.sqrt(rng()) * (0.56 + 0.66 * lockDisarray);
     const clumpPull = 1 - 0.48 * lockDisarray;
@@ -970,28 +1007,42 @@ function expandMacroLockStrands(
       vBase = 0.14 * lockRoundness;
     } else if (isBasalCushion) {
       isInnerFill = true;
-      const lateralSpread = isShortHaircut ? 1.35 : 1.15;
+      const lateralSpread = isShortHaircut ? 1.38 : 1.15;
       uBase = (rng() - 0.5) * 2 * lateralSpread;
-      vBase = -0.32 + rng() * 0.54;
+      vBase = -0.3 + rng() * 0.58;
       strandWidthScales[outIdx] = 0.9 + rng() * 0.14;
     } else if (
+      isDetachedTubularLock &&
+      volumeFillRatio > 0.04 &&
+      layerRoll < 0.42 * volumeFillRatio
+    ) {
+      // Solid 360-deg 3D interior core fill for tubular plaits & closed lower brush tails (prevents hollow brush shells!)
+      isInnerFill = true;
+      isCoreVolumeFiber = true;
+      const coreR = Math.sqrt(rng()) * 0.92;
+      uBase = Math.cos(diskTheta) * coreR;
+      vBase = Math.sin(diskTheta) * coreR;
+    } else if (
       volumeFillRatio > 0.02 &&
-      layerRoll < 0.26 * volumeFillRatio
+      layerRoll < 0.28 * volumeFillRatio
     ) {
       isInnerFill = true;
-      uBase = (rng() - 0.5) * 1.65;
-      vBase = -(0.16 + rng() * 0.58) * volumeFillRatio;
+      uBase = (rng() - 0.5) * 1.72;
+      vBase = -(0.14 + rng() * 0.58) * volumeFillRatio;
     } else {
       uBase = clamp(
         sc.cu * clumpPull + Math.cos(diskTheta) * diskRad,
-        -1.2,
-        1.2
+        -1.22,
+        1.22
       );
       vBase = clamp(
         sc.cv * clumpPull +
-          Math.sin(diskTheta) * diskRad * (0.35 + 0.65 * lockRoundness),
-        -0.84,
-        1.15
+          Math.sin(diskTheta) *
+            diskRad *
+            ((isShortHaircut ? 0.54 : 0.35) +
+              (isShortHaircut ? 0.46 : 0.65) * lockRoundness),
+        -0.78,
+        1.16
       );
     }
 
@@ -1111,11 +1162,24 @@ function expandMacroLockStrands(
       }
     }
 
+    const rootXAtStart = hasExactDermalRoot
+      ? effRootX
+      : lk.stationRootPositions[r03] * stInv +
+        lk.stationRootPositions[r13] * stFrac;
     const rootYAtStart = hasExactDermalRoot
       ? effRootY
       : lk.stationRootPositions[r03 + 1] * stInv +
         lk.stationRootPositions[r13 + 1] * stFrac;
+    const rootZAtStart = hasExactDermalRoot
+      ? effRootZ
+      : lk.stationRootPositions[r03 + 2] * stInv +
+        lk.stationRootPositions[r13 + 2] * stFrac;
     const isAboveEarRoot = rootYAtStart >= earCy - earRy * 0.16;
+    const isLateralTempleFiber =
+      detachedScalpAreaShare > 0.02 &&
+      Math.abs(rootXAtStart - noseX) >= cranRx * 0.52 &&
+      rootYAtStart <= foreheadHairlineY + faceUnit * 0.04 &&
+      rootZAtStart >= earCz - earRz * 0.35;
 
     const spanArc = Math.max(0.04, (sEnd - sStart) * lk.arcLength);
     // Smooth C∞ cranial-dense curve parameterization: concentrates ~2x finer segments over convex skull dome & ear arch!
@@ -1208,6 +1272,16 @@ function expandMacroLockStrands(
         dermBlend = heroCurve * rootDepthRatio * supportGate;
       }
 
+      const isTubularDetachedStation =
+        detachedScalpAreaShare > 0.02 && localSupport < 0.25;
+      if (isTubularDetachedStation && (isCoreVolumeFiber || (volumeFillRatio > 0.05 && layerRoll < 0.36 * volumeFillRatio))) {
+        // Pull core fibers toward the 3D medial centerline `(dermR)` of the braid & closed brush tail so the interior is solid 3D!
+        const coreCenterPull =
+          (0.38 + 0.5 * (1 - Math.min(1, Math.hypot(uBase, vBase)))) *
+          volumeFillRatio;
+        dermBlend = Math.max(dermBlend, coreCenterPull);
+      }
+
       const cx = outerCx * (1 - dermBlend) + dermRx * dermBlend;
       const cy = outerCy * (1 - dermBlend) + dermRy * dermBlend;
       const cz = outerCz * (1 - dermBlend) + dermRz * dermBlend;
@@ -1232,31 +1306,42 @@ function expandMacroLockStrands(
       );
       const rawHt =
         lk.halfThicknesses[idx0] * inv + lk.halfThicknesses[idx1] * frac;
-      // On `shortMedium`, `lk.spinePositions` ALREADY sits on the outer sculpted surface of the `.glb` wave tuft:
-      // cap outward expansion above the sculpted surface (`effHtOut`) while filling inward toward the dermal skull (`effHtIn`)!
+      // Distribute physical fibers across and inside the full 3D lock cross-section (`effHtOut` + `effHtIn`)
+      // so thin physical fibers (0.08-0.10 mm) and tubular braids/brush tails preserve the full 3D volume!
       let effHtOut: number;
       let effHtIn: number;
+      const localMedialDepth = Math.hypot(
+        outerCx - dermRx,
+        outerCy - dermRy,
+        outerCz - dermRz
+      );
       if (isShortHaircut) {
-        effHtOut =
+        effHtOut = Math.max(
+          0.0032,
           rawHt *
-          (0.16 + 0.46 * (1 - silLock)) *
-          (0.45 + 0.55 * lockRoundness);
-        const localDepth = Math.hypot(
-          outerCx - dermRx,
-          outerCy - dermRy,
-          outerCz - dermRz
+            (0.72 + 0.28 * (1 - silLock)) *
+            (0.55 + 0.45 * lockRoundness),
+          hw * (0.2 + 0.26 * lockRoundness)
         );
-        effHtIn = Math.max(rawHt * 1.15, Math.min(0.028, localDepth * 0.72));
+        effHtIn = Math.max(
+          rawHt * 0.96,
+          Math.min(0.024, localMedialDepth * 0.64)
+        );
       } else {
         effHtOut = Math.max(rawHt, hw * (0.15 + 0.65 * lockRoundness));
-        effHtIn = effHtOut * (localSupport > 0.2 ? 0.68 : 0.34);
+        effHtIn = isTubularDetachedStation
+          ? Math.max(effHtOut * 0.86, Math.min(0.046, localMedialDepth * 1.02))
+          : effHtOut * (localSupport > 0.2 ? 0.68 : 0.34);
       }
 
-      const clumpAlpha = isBasalCushion
+      const rawClumpAlpha = isBasalCushion
         ? smoothstep(0.32, 0.96, uParam) * (0.45 + 0.45 * effectiveClumping)
         : smoothstep(0.16, 0.88, uParam) *
           effectiveClumping *
           (isInnerFill ? 0.42 : 0.76);
+      const clumpAlpha = isTubularDetachedStation
+        ? rawClumpAlpha * 0.46
+        : rawClumpAlpha;
       const uClump = uBase * (1 - clumpAlpha) + sc.cu * clumpAlpha;
       const vClump = vBase * (1 - clumpAlpha) + sc.cv * clumpAlpha;
 
@@ -1287,9 +1372,14 @@ function expandMacroLockStrands(
             (1 - smoothstep(0.0, 0.42, sClamped));
       const pinchStrength =
         (0.32 + 0.56 * silLock) * (1 - 0.38 * lockDisarray);
-      const tipPinch = 1 - 0.54 * Math.pow(sClamped, 2.4) * pinchStrength;
+      const tipPinch = isTubularDetachedStation
+        ? 1 -
+          (0.22 * Math.pow(sClamped, 2.6) +
+            0.22 * smoothstep(0.9, 1.0, sClamped)) *
+            pinchStrength
+        : 1 - 0.54 * Math.pow(sClamped, 2.4) * pinchStrength;
       const envelopeScale =
-        (isShortHaircut ? 1.02 - 0.14 * silLock : 1.16 - 0.2 * silLock) *
+        (isShortHaircut ? 1.08 - 0.1 * silLock : 1.16 - 0.2 * silLock) *
         crownOverlapBoost *
         tipPinch;
 
@@ -1304,20 +1394,25 @@ function expandMacroLockStrands(
           ? 0.24
           : clamp(0.58 + 0.42 * vCur, 0.18, 1.32);
       const shortLiftDamp = isShortHaircut
-        ? 0.32 * (1.15 - 0.85 * silLock)
+        ? 0.46 * (1.15 - 0.72 * silLock)
         : 1.12 - 0.32 * silLock;
       const outwardLift =
         lockRootLift *
         arcLiftScale *
         liftProfile *
         layerLiftWeight *
-        shortLiftDamp;
+        shortLiftDamp *
+        (isTubularDetachedStation ? 0.35 : 1.0);
 
-      const normalEmergeScale = 1 - 0.72 * dermBlend;
+      const normalEmergeScale = isCoreVolumeFiber
+        ? 1 - 0.25 * dermBlend
+        : 1 - 0.72 * dermBlend;
       const lateralOffset =
         uCur * hw * envelopeScale * (1 - 0.16 * dermBlend);
       const dermalSeatLift =
-        p > 0 ? 0.0022 * dermBlend * smoothstep(0, 0.1, uParam) : 0;
+        p > 0 && !isTubularDetachedStation
+          ? 0.0022 * dermBlend * smoothstep(0, 0.1, uParam)
+          : 0;
       const normalOffset =
         (vCur * activeHt * envelopeScale + outwardLift) * normalEmergeScale +
         dermalSeatLift;
@@ -1369,11 +1464,49 @@ function expandMacroLockStrands(
         }
       }
 
-      if (!isInnerFill && config.tipFlyaways > 0.005 && uParam > 0.52) {
+      let inRigidCuff = false;
+      if (volume.cuffAnchors && volume.cuffAnchors.length > 0) {
+        for (let ci = 0; ci < volume.cuffAnchors.length; ci++) {
+          const cuff = volume.cuffAnchors[ci];
+          if (py < cuff.minY - 0.002 || py > cuff.maxY + 0.002) continue;
+          const rcx = px - cuff.center[0];
+          const rcy = py - cuff.center[1];
+          const rcz = pz - cuff.center[2];
+          const axProj =
+            rcx * cuff.axis[0] + rcy * cuff.axis[1] + rcz * cuff.axis[2];
+          let radX = rcx - axProj * cuff.axis[0];
+          let radY = rcy - axProj * cuff.axis[1];
+          let radZ = rcz - axProj * cuff.axis[2];
+          const radDist = Math.hypot(radX, radY, radZ);
+          if (radDist <= cuff.outerRadius * 1.35 + 0.008) {
+            inRigidCuff = true;
+            const maxCuffFiberR = Math.max(0.0028, cuff.innerRadius * 0.84);
+            if (radDist > maxCuffFiberR) {
+              const sClamp = maxCuffFiberR / radDist;
+              radX *= sClamp;
+              radY *= sClamp;
+              radZ *= sClamp;
+              px = cuff.center[0] + axProj * cuff.axis[0] + radX;
+              py = cuff.center[1] + axProj * cuff.axis[1] + radY;
+              pz = cuff.center[2] + axProj * cuff.axis[2] + radZ;
+            }
+            break;
+          }
+        }
+      }
+
+      if (
+        !inRigidCuff &&
+        !isInnerFill &&
+        config.tipFlyaways > 0.005 &&
+        uParam > 0.52
+      ) {
         const flyEnv = smoothstep(0.52, 1.0, uParam);
+        const templeFlyDamp = isLateralTempleFiber ? 0.25 : 1.0;
         const flyAmp =
           config.tipFlyaways *
           0.021 *
+          templeFlyDamp *
           flyEnv *
           flyEnv *
           (strandIdRand > 0.8 ? 1.7 : 0.45);
@@ -1476,7 +1609,8 @@ function expandMacroLockStrands(
     const effectiveCurl =
       config.curlAmount *
       (1 - silLock * 0.42) *
-      (isBasalCushion ? 0.52 : 1.0);
+      (isBasalCushion ? 0.52 : 1.0) *
+      (isLateralTempleFiber ? 0.38 : 1.0);
 
     finalizeStrandGeometryAndAttributes(
       outIdx,
@@ -1553,7 +1687,15 @@ function expandMacroLockStrands(
           (1.03 - Math.pow(rng(), 1.5) * (0.06 + 0.2 * lockDisarray)) *
           userLengthMod;
       }
-      sEnd = clamp(sEnd, Math.min(0.95, sStart + 0.28), 1.05 * userLengthMod);
+      const isTempleOriginLock =
+        detachedScalpAreaShare > 0.02 &&
+        Math.abs(lk.stationRootPositions[0] - noseX) >= cranRx * 0.52 &&
+        lk.stationRootPositions[1] <= foreheadHairlineY + faceUnit * 0.04 &&
+        lk.stationRootPositions[2] >= earCz - earRz * 0.35;
+      const maxSEnd = isTempleOriginLock
+        ? Math.min(1.0, userLengthMod)
+        : 1.05 * userLengthMod;
+      sEnd = clamp(sEnd, Math.min(0.95, sStart + 0.28), maxSEnd);
 
       emitMacroLockFiber(
         l,
@@ -1675,7 +1817,21 @@ function expandMacroLockStrands(
                     fx * lk.spineTangents[st3] +
                     fy * lk.spineTangents[st3 + 1] +
                     fz * lk.spineTangents[st3 + 2];
-                  if (fDot > 0.05) {
+                  if (
+                    fDot > 0.05 &&
+                    !(
+                      detachedScalpAreaShare > 0 &&
+                      volume.isEmptyExteriorAirBetween &&
+                      volume.isEmptyExteriorAirBetween(
+                        rootX,
+                        rootY,
+                        rootZ,
+                        lk.spinePositions[st3],
+                        lk.spinePositions[st3 + 1],
+                        lk.spinePositions[st3 + 2]
+                      )
+                    )
+                  ) {
                     const dxS = surfX - lk.spinePositions[st3];
                     const dyS = surfY - lk.spinePositions[st3 + 1];
                     const dzS = surfZ - lk.spinePositions[st3 + 2];
@@ -1700,7 +1856,7 @@ function expandMacroLockStrands(
         }
       }
 
-      // Global all-locks cranial station fallback (only scalp-supported cranial stations — never free-hanging lower cheek/throat locks!)
+      // Global all-locks cranial station fallback (only scalp-supported cranial stations with NO open-air gap!)
       if (bestLid < 0) {
         const hintLid = triangleLockIds[triIdx];
         for (let lid = 0; lid < lockCount; lid++) {
@@ -1713,9 +1869,20 @@ function expandMacroLockStrands(
           const hintBonus = lid === hintLid ? 0.72 : 1.0;
           for (let st = 0; st <= capSt; st += 2) {
             const st3 = st * 3;
+            if (lk.stationScalpWeights[st] <= 0) {
+              continue;
+            }
             if (
-              lk.stationScalpWeights[st] <= 0 &&
-              (st > 2 || lk.spinePositions[st3 + 1] < chinY)
+              detachedScalpAreaShare > 0 &&
+              volume.isEmptyExteriorAirBetween &&
+              volume.isEmptyExteriorAirBetween(
+                rootX,
+                rootY,
+                rootZ,
+                lk.spinePositions[st3],
+                lk.spinePositions[st3 + 1],
+                lk.spinePositions[st3 + 2]
+              )
             ) {
               continue;
             }
@@ -1740,7 +1907,21 @@ function expandMacroLockStrands(
           let nearD2 = Infinity;
           for (let lid = 0; lid < lockCount; lid++) {
             const lk = locks[lid];
-            if (lk.spinePositions[1] < chinY) continue;
+            if (lk.stationScalpWeights[0] <= 0) continue;
+            if (
+              detachedScalpAreaShare > 0 &&
+              volume.isEmptyExteriorAirBetween &&
+              volume.isEmptyExteriorAirBetween(
+                rootX,
+                rootY,
+                rootZ,
+                lk.spinePositions[0],
+                lk.spinePositions[1],
+                lk.spinePositions[2]
+              )
+            ) {
+              continue;
+            }
             const dx0 = rootX - lk.stationRootPositions[0];
             const dy0 = rootY - lk.stationRootPositions[1];
             const dz0 = rootZ - lk.stationRootPositions[2];
@@ -1751,7 +1932,7 @@ function expandMacroLockStrands(
               bestSt = 0;
             }
           }
-          if (bestLid < 0) bestLid = 0;
+          if (bestLid < 0) continue;
         }
       }
 
@@ -1783,7 +1964,15 @@ function expandMacroLockStrands(
           (1.03 - Math.pow(rng(), 1.55) * (0.06 + 0.2 * lockDisarray)) *
           userLengthMod;
       }
-      sEnd = clamp(sEnd, Math.min(0.96, sStart + 0.3), 1.05 * userLengthMod);
+      const isTempleFollicle =
+        detachedScalpAreaShare > 0.02 &&
+        Math.abs(rootX - noseX) >= cranRx * 0.52 &&
+        rootY <= foreheadHairlineY + faceUnit * 0.04 &&
+        rootZ >= earCz - earRz * 0.35;
+      const maxFollicleSEnd = isTempleFollicle
+        ? Math.min(1.0, userLengthMod)
+        : 1.05 * userLengthMod;
+      sEnd = clamp(sEnd, Math.min(0.96, sStart + 0.3), maxFollicleSEnd);
 
       const subClumps = lockSubClumps[bestLid];
       const sc = subClumps[k % subClumps.length];
@@ -1834,7 +2023,9 @@ function traceVolumetricGuidePath(
   minBoundY: number,
   volume: SegmentedHairVolume,
   hitScratch: NearestSurfaceQuery,
-  outPts: Float32Array
+  outPts: Float32Array,
+  isDetachedStart = false,
+  hasAnyDetachedHair = false
 ): void {
   const {
     noseTip,
@@ -1843,12 +2034,18 @@ function traceVolumetricGuidePath(
     chinY,
     earCenter,
     earRadii,
+    craniumCenter,
     resolvedHairstyle,
   } = volume.semantics;
   const noseX = noseTip[0];
+  const cranCz = craniumCenter[2];
   const isShortHaircut = resolvedHairstyle === 'shortMedium';
   const projectSkin =
     groupId === 0 ? volume.projectOutsideMannequinSkin : undefined;
+  const hasDetachedDomain =
+    hasAnyDetachedHair ||
+    Boolean(volume.cuffAnchors && volume.cuffAnchors.length > 0) ||
+    isDetachedStart;
 
   const segments = pointsPerStrand - 1;
 
@@ -1907,11 +2104,12 @@ function traceVolumetricGuidePath(
   let dy = initFlowY;
   let dz = initFlowZ;
 
-  // On high protruding sculpted waves (`groupId === 0` above chin with deep skull recess),
+  // On high protruding sculpted waves (`groupId === 0` attached cranial scalp above chin with deep skull recess),
   // walk the outer carrier slightly upstream (`-initFlow`) so the strand emerges from an upstream scalp follicle
   // and passes directly through its spawned outer wave crest `(surfStartX, surfStartY, surfStartZ)`!
   if (
     groupId === 0 &&
+    !isDetachedStart &&
     surfStartY >= chinY &&
     rootRecessDepth > 0.016
   ) {
@@ -1934,7 +2132,19 @@ function traceVolumetricGuidePath(
       if (
         nuy >= chinY &&
         volume.queryNearestSurface(nux, nuy, nuz, hitScratch, 0) &&
-        hitScratch.distSq <= 0.022 * 0.022
+        hitScratch.distSq <= 0.022 * 0.022 &&
+        !(
+          hasDetachedDomain &&
+          volume.isEmptyExteriorAirBetween &&
+          volume.isEmptyExteriorAirBetween(
+            ux,
+            uy,
+            uz,
+            hitScratch.px,
+            hitScratch.py,
+            hitScratch.pz
+          )
+        )
       ) {
         ux = nux * 0.35 + hitScratch.px * 0.65;
         uy = nuy * 0.35 + hitScratch.py * 0.65;
@@ -2058,112 +2268,208 @@ function traceVolumetricGuidePath(
     let surfNy = emergeNy;
     let surfNz = emergeNz;
 
-    if (volume.queryNearestSurface(candSx, candSy, candSz, hitScratch, groupId)) {
-      surfNx = hitScratch.pnx;
-      surfNy = hitScratch.pny;
-      surfNz = hitScratch.pnz;
-      if (groupId === 1 && surfNz < 0.25) {
-        surfNz = Math.max(0.48, surfNz);
-        surfNy = Math.max(-0.3, surfNy);
-        const snL = Math.hypot(surfNx, surfNy, surfNz) || 1;
-        surfNx /= snL;
-        surfNy /= snL;
-        surfNz /= snL;
+    // Route By-Volume carrier smoothly through any separated RigidCuffAnchor waist channel into the plait/brush below
+    let insideCuffTunnel = false;
+    if (groupId === 0 && volume.cuffAnchors && volume.cuffAnchors.length > 0) {
+      for (let ci = 0; ci < volume.cuffAnchors.length; ci++) {
+        const cuff = volume.cuffAnchors[ci];
+        if (candSy < cuff.minY - 0.008 || candSy > cuff.maxY + 0.008) continue;
+        let axX = cuff.axis[0];
+        let axY = cuff.axis[1];
+        let axZ = cuff.axis[2];
+        if (axY > 0) {
+          axX = -axX;
+          axY = -axY;
+          axZ = -axZ;
+        }
+        const rcx = candSx - cuff.center[0];
+        const rcy = candSy - cuff.center[1];
+        const rcz = candSz - cuff.center[2];
+        const axProj = rcx * axX + rcy * axY + rcz * axZ;
+        let radX = rcx - axProj * axX;
+        let radY = rcy - axProj * axY;
+        let radZ = rcz - axProj * axZ;
+        const radDist = Math.hypot(radX, radY, radZ);
+        if (radDist <= cuff.outerRadius * 1.38 + 0.008) {
+          insideCuffTunnel = true;
+          const maxWaistR = Math.max(0.0028, cuff.innerRadius * 0.65);
+          if (radDist > maxWaistR) {
+            const sClamp = maxWaistR / radDist;
+            radX *= sClamp;
+            radY *= sClamp;
+            radZ *= sClamp;
+          }
+          candSx = cuff.center[0] + axProj * axX + radX;
+          candSy = cuff.center[1] + axProj * axY + radY;
+          candSz = cuff.center[2] + axProj * axZ + radZ;
+          dx = dx * 0.45 + axX * 0.55;
+          dy = dy * 0.45 + axY * 0.55;
+          dz = dz * 0.45 + axZ * 0.55;
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          dx /= dl;
+          dy /= dl;
+          dz /= dl;
+          break;
+        }
       }
+    }
 
-      if (groupId === 1) {
-        const lockArch = 0.002 * Math.sin(t * Math.PI * 0.85);
-        const desiredSignedOffset =
-          -rootRecessDepth * (1 - emergeAlpha) +
-          (targetLayerOffset + lockArch) * emergeAlpha;
-        const currentSignedOffset =
-          (candSx - hitScratch.px) * surfNx +
-          (candSy - hitScratch.py) * surfNy +
-          (candSz - hitScratch.pz) * surfNz;
-        const lockStrength =
-          silhouetteLock * (0.55 + 0.45 * emergeAlpha) * (1 - t * 0.22);
-        const minAllowedOffset = -rootRecessDepth * (1 - emergeAlpha) - 0.0015;
-        const blendedOffset = Math.max(
-          minAllowedOffset,
-          currentSignedOffset * (1 - lockStrength) +
-            desiredSignedOffset * lockStrength
-        );
-        const offsetDelta = blendedOffset - currentSignedOffset;
-        candSx += surfNx * offsetDelta;
-        candSy += surfNy * offsetDelta;
-        candSz += surfNz * offsetDelta;
+    if (
+      !insideCuffTunnel &&
+      volume.queryNearestSurface(candSx, candSy, candSz, hitScratch, groupId)
+    ) {
+      const dist = Math.sqrt(hitScratch.distSq);
+      const airBlocked =
+        hasDetachedDomain &&
+        groupId === 0 &&
+        dist > 0.013 &&
+        volume.isEmptyExteriorAirBetween
+          ? volume.isEmptyExteriorAirBetween(
+              sx,
+              sy,
+              sz,
+              hitScratch.px,
+              hitScratch.py,
+              hitScratch.pz
+            )
+          : false;
+
+      if (airBlocked) {
+        // Never jump across empty exterior neck air onto a detached braid or shoot nape fuzz into the gap!
+        stepScale = 0.04;
       } else {
-        // Keep the outer carrier `(candSx, candSy, candSz)` riding right on the outer sculpted wave shell!
-        const dist = Math.sqrt(hitScratch.distSq);
-        if (isShortHaircut && groupId === 0 && dist > 0.017) {
-          // Past a short sculpted tuft tip: taper step length cleanly so wave tips don't shoot straight spikes into thin air
-          stepScale = clamp(1 - (dist - 0.017) * 26, 0.36, 1.0);
+        surfNx = hitScratch.pnx;
+        surfNy = hitScratch.pny;
+        surfNz = hitScratch.pnz;
+        if (groupId === 1 && surfNz < 0.25) {
+          surfNz = Math.max(0.48, surfNz);
+          surfNy = Math.max(-0.3, surfNy);
+          const snL = Math.hypot(surfNx, surfNy, surfNz) || 1;
+          surfNx /= snL;
+          surfNy /= snL;
+          surfNz /= snL;
         }
-        const nearGate = 1 - smoothstep(0.016, 0.048, dist);
-        const lockStrength =
-          silhouetteLock * nearGate * (0.72 + 0.28 * (1 - t * 0.35));
-        const currentNormalOff =
-          (candSx - hitScratch.px) * surfNx +
-          (candSy - hitScratch.py) * surfNy +
-          (candSz - hitScratch.pz) * surfNz;
-        candSx -= surfNx * currentNormalOff * lockStrength;
-        candSy -= surfNy * currentNormalOff * lockStrength;
-        candSz -= surfNz * currentNormalOff * lockStrength;
 
-        if (dist > 0.004 && lockStrength > 0.1) {
-          const tangPull = lockStrength * 0.38;
-          candSx += (hitScratch.px - candSx) * tangPull;
-          candSy += (hitScratch.py - candSy) * tangPull;
-          candSz += (hitScratch.pz - candSz) * tangPull;
+        if (groupId === 1) {
+          const lockArch = 0.002 * Math.sin(t * Math.PI * 0.85);
+          const desiredSignedOffset =
+            -rootRecessDepth * (1 - emergeAlpha) +
+            (targetLayerOffset + lockArch) * emergeAlpha;
+          const currentSignedOffset =
+            (candSx - hitScratch.px) * surfNx +
+            (candSy - hitScratch.py) * surfNy +
+            (candSz - hitScratch.pz) * surfNz;
+          const lockStrength =
+            silhouetteLock * (0.55 + 0.45 * emergeAlpha) * (1 - t * 0.22);
+          const minAllowedOffset = -rootRecessDepth * (1 - emergeAlpha) - 0.0015;
+          const blendedOffset = Math.max(
+            minAllowedOffset,
+            currentSignedOffset * (1 - lockStrength) +
+              desiredSignedOffset * lockStrength
+          );
+          const offsetDelta = blendedOffset - currentSignedOffset;
+          candSx += surfNx * offsetDelta;
+          candSy += surfNy * offsetDelta;
+          candSz += surfNz * offsetDelta;
+        } else {
+          // Keep the outer carrier `(candSx, candSy, candSz)` riding right on the outer sculpted wave/braid shell!
+          const napeBorderTol = Math.max(0.011, faceUnit * 0.065);
+          const detachedBorderTol = Math.max(0.016, faceUnit * 0.095);
+          const isAttachedOccipitalNape =
+            groupId === 0 &&
+            !isDetachedStart &&
+            !isShortHaircut &&
+            hasDetachedDomain &&
+            sy < earCenter[1] + earRadii[1] * 0.28 &&
+            sz < cranCz;
+          if (isAttachedOccipitalNape && dist > napeBorderTol) {
+            // Stop attached occipital nape streamlines cleanly at the nape hairline border (eliminates open-air nape fuzz!)
+            stepScale = clamp(
+              1 - ((dist - napeBorderTol) / Math.max(0.01, faceUnit * 0.12)),
+              0.04,
+              1.0
+            );
+          } else if (
+            groupId === 0 &&
+            isDetachedStart &&
+            dist > detachedBorderTol
+          ) {
+            stepScale = clamp(
+              1 -
+                ((dist - detachedBorderTol) / Math.max(0.015, faceUnit * 0.16)),
+              0.14,
+              1.0
+            );
+          } else if (isShortHaircut && groupId === 0 && dist > 0.017) {
+            // Past a short sculpted tuft tip: taper step length cleanly so wave tips don't shoot straight spikes into thin air
+            stepScale = clamp(1 - (dist - 0.017) * 26, 0.36, 1.0);
+          }
+          const nearGate = 1 - smoothstep(0.016, 0.048, dist);
+          const lockStrength =
+            silhouetteLock * nearGate * (0.72 + 0.28 * (1 - t * 0.35));
+          const currentNormalOff =
+            (candSx - hitScratch.px) * surfNx +
+            (candSy - hitScratch.py) * surfNy +
+            (candSz - hitScratch.pz) * surfNz;
+          candSx -= surfNx * currentNormalOff * lockStrength;
+          candSy -= surfNy * currentNormalOff * lockStrength;
+          candSz -= surfNz * currentNormalOff * lockStrength;
+
+          if (dist > 0.004 && lockStrength > 0.1) {
+            const tangPull = lockStrength * 0.38;
+            candSx += (hitScratch.px - candSx) * tangPull;
+            candSy += (hitScratch.py - candSy) * tangPull;
+            candSz += (hitScratch.pz - candSz) * tangPull;
+          }
         }
+
+        let nfx =
+          hitScratch.fgx * (1 - effectiveTexWeight) +
+          hitScratch.ftx * effectiveTexWeight;
+        let nfy =
+          hitScratch.fgy * (1 - effectiveTexWeight) +
+          hitScratch.fty * effectiveTexWeight;
+        let nfz =
+          hitScratch.fgz * (1 - effectiveTexWeight) +
+          hitScratch.ftz * effectiveTexWeight;
+        const nfLen = Math.hypot(nfx, nfy, nfz) || 1;
+        nfx /= nfLen;
+        nfy /= nfLen;
+        nfz /= nfLen;
+
+        if (groupId === 0 && nfx * dx + nfy * dy + nfz * dz < -0.2) {
+          nfx = -nfx;
+          nfy = -nfy;
+          nfz = -nfz;
+        }
+        if (groupId === 1 && nfy > -0.1) {
+          nfy = -0.26;
+          const mLen = Math.hypot(nfx, nfy, nfz) || 1;
+          nfx /= mLen;
+          nfy /= mLen;
+          nfz /= mLen;
+        }
+
+        const outBoost =
+          groupId === 1 && rootRecessDepth > 0.01 ? (1 - emergeAlpha) * 0.34 : 0;
+        const gravityDroop =
+          (groupId === 1
+            ? 0.12
+            : (1 - silhouetteLock) * (isShortHaircut ? 0.14 : 0.26)) * t;
+
+        dx = dx * 0.34 + nfx * 0.66 + surfNx * outBoost;
+        dy = dy * 0.34 + nfy * 0.66 + surfNy * outBoost - gravityDroop;
+        dz = dz * 0.34 + nfz * 0.66 + surfNz * outBoost;
+
+        if (groupId === 1) {
+          dy = Math.min(dy, -0.12);
+        }
+
+        const dLen = Math.hypot(dx, dy, dz) || 1;
+        dx /= dLen;
+        dy /= dLen;
+        dz /= dLen;
       }
-
-      let nfx =
-        hitScratch.fgx * (1 - effectiveTexWeight) +
-        hitScratch.ftx * effectiveTexWeight;
-      let nfy =
-        hitScratch.fgy * (1 - effectiveTexWeight) +
-        hitScratch.fty * effectiveTexWeight;
-      let nfz =
-        hitScratch.fgz * (1 - effectiveTexWeight) +
-        hitScratch.ftz * effectiveTexWeight;
-      const nfLen = Math.hypot(nfx, nfy, nfz) || 1;
-      nfx /= nfLen;
-      nfy /= nfLen;
-      nfz /= nfLen;
-
-      if (groupId === 0 && nfx * dx + nfy * dy + nfz * dz < -0.2) {
-        nfx = -nfx;
-        nfy = -nfy;
-        nfz = -nfz;
-      }
-      if (groupId === 1 && nfy > -0.1) {
-        nfy = -0.26;
-        const mLen = Math.hypot(nfx, nfy, nfz) || 1;
-        nfx /= mLen;
-        nfy /= mLen;
-        nfz /= mLen;
-      }
-
-      const outBoost =
-        groupId === 1 && rootRecessDepth > 0.01 ? (1 - emergeAlpha) * 0.34 : 0;
-      const gravityDroop =
-        (groupId === 1
-          ? 0.12
-          : (1 - silhouetteLock) * (isShortHaircut ? 0.14 : 0.26)) * t;
-
-      dx = dx * 0.34 + nfx * 0.66 + surfNx * outBoost;
-      dy = dy * 0.34 + nfy * 0.66 + surfNy * outBoost - gravityDroop;
-      dz = dz * 0.34 + nfz * 0.66 + surfNz * outBoost;
-
-      if (groupId === 1) {
-        dy = Math.min(dy, -0.12);
-      }
-
-      const dLen = Math.hypot(dx, dy, dz) || 1;
-      dx /= dLen;
-      dy /= dLen;
-      dz /= dLen;
     }
 
     const effStep = baseStepLen * stepScale;
@@ -2192,7 +2498,7 @@ function traceVolumetricGuidePath(
     } else {
       const lockArch =
         (isShortHaircut ? 0.0018 : 0.0035) * Math.sin(t * Math.PI * 0.85);
-      const layerOff = targetLayerOffset + lockArch;
+      const layerOff = insideCuffTunnel ? 0 : targetLayerOffset + lockArch;
       const targetX = sx + surfNx * layerOff;
       const targetY = sy + surfNy * layerOff;
       const targetZ = sz + surfNz * layerOff;
@@ -2293,18 +2599,34 @@ function traceFlowFieldSubset(
   const earCy = semantics.earCenter[1];
   const earRy = semantics.earRadii[1];
   const projectSkin = volume.projectOutsideMannequinSkin;
+  let hasAnyDetachedHair = Boolean(
+    volume.cuffAnchors && volume.cuffAnchors.length > 0
+  );
+  if (!hasAnyDetachedHair && volume.detachedHairMask) {
+    for (let t = 0; t < volume.detachedHairMask.length; t++) {
+      if (volume.detachedHairMask[t] === 1) {
+        hasAnyDetachedHair = true;
+        break;
+      }
+    }
+  }
 
-  // 1. Spawn zone-isolated Master Clump Guides
-  const clumpCount = clamp(Math.round(strandBudget / 15), 40, 680);
-  const clumpCellSize = 0.075;
+  // 1. Spawn zone-isolated, lobe-coherent Master Clump Guides
+  const clumpCount = clamp(Math.round(strandBudget / 12), 52, 760);
+  const clumpCellSize = 0.046;
   const clumpGrid = new Map<number, MasterClumpGuide[]>();
 
   for (let c = 0; c < clumpCount; c++) {
     const targetW = ((c + rng()) / clumpCount) * subsetTotalWeight;
     const subIdx = pickByCumulativeWeight(subsetCumWeights, targetW);
     const activePos = subsetActivePositions[subIdx];
-    const tri = samples[activeSampleIndices[activePos]];
+    const tIdx = activeSampleIndices[activePos];
+    const tri = samples[tIdx];
     const groupId = sampleGroupIds[activePos];
+    const isDetached =
+      groupId === 0 && volume.detachedHairMask
+        ? volume.detachedHairMask[tIdx] === 1
+        : false;
 
     let u = rng();
     let v = rng();
@@ -2395,7 +2717,9 @@ function traceFlowFieldSubset(
       minBoundY,
       volume,
       hitScratch,
-      pts
+      pts,
+      isDetached,
+      hasAnyDetachedHair
     );
 
     const guide: MasterClumpGuide = {
@@ -2404,6 +2728,13 @@ function traceFlowFieldSubset(
       surfRootX: surfX,
       surfRootY: surfY,
       surfRootZ: surfZ,
+      rootPnx: tri.pnx,
+      rootPny: tri.pny,
+      rootPnz: tri.pnz,
+      initFlowX: initDx,
+      initFlowY: initDy,
+      initFlowZ: initDz,
+      isDetached,
       pts,
       phase: rng() * Math.PI * 2,
       hasAssignedGuideStrand: false,
@@ -2426,13 +2757,22 @@ function traceFlowFieldSubset(
     sx: number,
     sy: number,
     sz: number,
-    groupId: number
+    groupId: number,
+    pnx: number,
+    pny: number,
+    pnz: number,
+    fx: number,
+    fy: number,
+    fz: number,
+    isDetached: boolean
   ): MasterClumpGuide | null => {
     const cx = Math.floor(sx / clumpCellSize);
     const cy = Math.floor(sy / clumpCellSize);
     const cz = Math.floor(sz / clumpCellSize);
+    const maxDetClumpR = Math.max(0.036, volume.semantics.faceUnit * 0.15);
     let best: MasterClumpGuide | null = null;
-    let bestD2 = groupId === 1 ? 0.0025 : Infinity;
+    let bestD2 =
+      groupId === 1 ? 0.0025 : isDetached ? maxDetClumpR * maxDetClumpR : Infinity;
 
     for (let dz = -1; dz <= 1; dz++) {
       for (let dy = -1; dy <= 1; dy++) {
@@ -2444,11 +2784,36 @@ function traceFlowFieldSubset(
           for (let i = 0; i < bucket.length; i++) {
             const g = bucket[i];
             if (g.groupId !== groupId) continue;
+            if (groupId === 0) {
+              if (g.isDetached !== isDetached) continue;
+              const nDot =
+                pnx * g.rootPnx + pny * g.rootPny + pnz * g.rootPnz;
+              if (nDot < (isDetached ? 0.36 : 0.12)) continue;
+              const fDot =
+                fx * g.initFlowX + fy * g.initFlowY + fz * g.initFlowZ;
+              if (fDot < (isDetached ? 0.32 : 0.04)) continue;
+            }
             const ddx = sx - g.surfRootX;
             const ddy = sy - g.surfRootY;
             const ddz = sz - g.surfRootZ;
             const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
             if (d2 < bestD2) {
+              if (
+                hasAnyDetachedHair &&
+                groupId === 0 &&
+                d2 > 0.014 * 0.014 &&
+                volume.isEmptyExteriorAirBetween &&
+                volume.isEmptyExteriorAirBetween(
+                  sx,
+                  sy,
+                  sz,
+                  g.surfRootX,
+                  g.surfRootY,
+                  g.surfRootZ
+                )
+              ) {
+                continue;
+              }
               bestD2 = d2;
               best = g;
             }
@@ -2469,8 +2834,13 @@ function traceFlowFieldSubset(
     const targetW = ((i + rng()) / strandBudget) * subsetTotalWeight;
     const subIdx = pickByCumulativeWeight(subsetCumWeights, targetW);
     const activePos = subsetActivePositions[subIdx];
-    const tri: SurfaceSample = samples[activeSampleIndices[activePos]];
+    const tIdx = activeSampleIndices[activePos];
+    const tri: SurfaceSample = samples[tIdx];
     const groupId = sampleGroupIds[activePos];
+    const isDetached =
+      groupId === 0 && volume.detachedHairMask
+        ? volume.detachedHairMask[tIdx] === 1
+        : false;
 
     let u = rng();
     let v = rng();
@@ -2511,6 +2881,16 @@ function traceFlowFieldSubset(
       } else {
         targetLayerOffset = 0.0005 + rng() * 0.0038;
       }
+    } else if (
+      isDetached &&
+      volumeFillRatio > 0.02 &&
+      layerRoll < 0.42 * volumeFillRatio
+    ) {
+      // Solid 3D medial core fill inside tubular braid lobes & lower brush tail in By Volume mode
+      isInnerFillLayer = true;
+      targetLayerOffset =
+        -Math.min(0.044, Math.max(0.005, recessDepth * (0.28 + rng() * 0.68))) *
+        volumeFillRatio;
     } else if (volumeFillRatio > 0.02 && layerRoll < 0.34 * volumeFillRatio) {
       isInnerFillLayer = true;
       targetLayerOffset =
@@ -2591,12 +2971,26 @@ function traceFlowFieldSubset(
       minBoundY,
       volume,
       hitScratch,
-      rawPts
+      rawPts,
+      isDetached,
+      hasAnyDetachedHair
     );
 
     const clumpGuide =
       config.clumping > 0.01
-        ? findNearestClumpGuide(surfX, surfY, surfZ, groupId)
+        ? findNearestClumpGuide(
+            surfX,
+            surfY,
+            surfZ,
+            groupId,
+            tri.pnx,
+            tri.pny,
+            tri.pnz,
+            initDx,
+            initDy,
+            initDz,
+            isDetached
+          )
         : null;
     let isGuide = false;
     if (clumpGuide && !clumpGuide.hasAssignedGuideStrand) {
@@ -2622,15 +3016,21 @@ function traceFlowFieldSubset(
             ? isInnerFillLayer
               ? 0.35
               : 0.55
-            : isInnerFillLayer
-              ? 0.52
-              : 0.82;
+            : isDetached
+              ? isInnerFillLayer
+                ? 0.28
+                : 0.54
+              : isInnerFillLayer
+                ? 0.52
+                : 0.82;
     const maxClumpDist =
       groupId === 3 || groupId === 4
         ? 0.018
         : groupId === 1
           ? 0.05
-          : 0.145;
+          : isDetached
+            ? 0.036
+            : 0.145;
     const flyZoneScale =
       groupId === 3
         ? 0.04
@@ -2843,22 +3243,44 @@ function traceScalpShortCoverageLayer(
     }
 
     const uLat = Math.abs(rx - noseX) / cranRx;
+    const isLateralTempleDermis =
+      uLat >= 0.74 &&
+      rz <= cranCz + cranRz * 0.54 &&
+      rz >= earCz + earRz * 0.22;
 
-    // 2. Hard forehead & facial-zone exclusion (even if bangs overhang the forehead!)
-    if (rz > cranCz + cranRz * 0.06 && uLat < 0.92) {
-      const frontalFloorY = evaluateFrontalHairlineFloorY(rx);
-      if (ry < frontalFloorY) return true;
-      if (uLat < 0.76 && triY < foreheadHairlineY - faceUnit * 0.012) {
+    // 2. Hard forehead & facial-zone exclusion (even if bangs overhang the forehead!),
+    //    while allowing true lateral temple / pre-auricular sideburn dermis (`uLat >= 0.74`)
+    if (isLateralTempleDermis) {
+      const templeFwdT = smoothstep(
+        earCz + earRz * 0.22,
+        cranCz + cranRz * 0.54,
+        rz
+      );
+      const minTempleY =
+        Math.max(earCy - earRy * 0.12, browY - faceUnit * 0.04) *
+          (1 - templeFwdT) +
+        (foreheadHairlineY - faceUnit * 0.035) * templeFwdT;
+      if (ry < minTempleY) return true;
+    } else {
+      if (rz > cranCz + cranRz * 0.06 && uLat < 0.92) {
+        const frontalFloorY = evaluateFrontalHairlineFloorY(rx);
+        if (ry < frontalFloorY) return true;
+        if (uLat < 0.74 && triY < foreheadHairlineY - faceUnit * 0.012) {
+          return true;
+        }
+      }
+      if (
+        rz > cranCz - cranRz * 0.04 &&
+        ry < browY + faceUnit * 0.09 &&
+        uLat < 0.76
+      ) {
         return true;
       }
-    }
-    if (rz > cranCz - cranRz * 0.04 && ry < browY + faceUnit * 0.09 && uLat < 0.84) {
-      return true;
-    }
-    if (rz > cranCz && ry < foreheadHairlineY && uLat < 0.88) {
-      const barrierZ = semantics.getFaceSkinBarrierZ(rx, ry);
-      if (Number.isFinite(barrierZ) && rz >= barrierZ - faceUnit * 0.065) {
-        return true;
+      if (rz > cranCz && ry < foreheadHairlineY && uLat < 0.78) {
+        const barrierZ = semantics.getFaceSkinBarrierZ(rx, ry);
+        if (Number.isFinite(barrierZ) && rz >= barrierZ - faceUnit * 0.065) {
+          return true;
+        }
       }
     }
 
@@ -2870,8 +3292,8 @@ function traceScalpShortCoverageLayer(
     }
     if (
       uLat > 0.76 &&
-      Math.abs(rz - earCz) < earRz * 1.26 &&
-      ry < earCy + earRy * 0.76
+      Math.abs(rz - earCz) < earRz * 1.18 &&
+      ry < earCy + earRy * 0.72
     ) {
       return true;
     }
@@ -2891,6 +3313,9 @@ function traceScalpShortCoverageLayer(
     if (sampleGroupIds[i] !== 0) continue;
     const tIdx = activeSampleIndices[i];
     if (volume.triangleZoneIds[tIdx] !== 0) continue;
+    if (volume.detachedHairMask && volume.detachedHairMask[tIdx] === 1) {
+      continue;
+    }
 
     const tri = samples[tIdx];
     if (tri.area < 1e-9 || tri.cavity > 0.78) continue;
@@ -3039,9 +3464,13 @@ function traceScalpShortCoverageLayer(
       napeFade = 1 - postWeight * (1 - rawNape);
     }
 
-    // 3) Smooth Anterior Hairline Edge (above forehead exclusion line)
+    // 3) Smooth Anterior Hairline Edge (above forehead exclusion line, arching into lateral temple dermis)
     let antFade = 1.0;
-    if (irz > cranCz + cranRz * 0.06 && uLat < 0.92) {
+    const isLatTempleCand =
+      uLat >= 0.74 &&
+      irz <= cranCz + cranRz * 0.54 &&
+      irz >= earCz + earRz * 0.22;
+    if (!isLatTempleCand && irz > cranCz + cranRz * 0.06 && uLat < 0.92) {
       const frontalFloor = evaluateFrontalHairlineFloorY(irx);
       antFade = smoothstep(frontalFloor, frontalFloor + faceUnit * 0.13, iry);
     }
@@ -3072,6 +3501,13 @@ function traceScalpShortCoverageLayer(
       cumWeights[k] = weightTotal;
       continue;
     }
+    const iPos = candActivePos[k];
+    const irx = inferredRootPositions[iPos * 3];
+    const irz = inferredRootPositions[iPos * 3 + 2];
+    const uLat = Math.abs(irx - noseX) / cranRx;
+    const templeDensityBoost =
+      uLat >= 0.7 && irz >= earCz - earRz * 0.35 ? 1.42 : 1.0;
+
     const cellIdx = candCellIdx[k];
     const elIdx = (cellIdx / AZ_BINS) | 0;
     const lat = ((elIdx + 0.5) / EL_BINS) * 1.35 - 0.35;
@@ -3079,9 +3515,12 @@ function traceScalpShortCoverageLayer(
     const targetCellArea = meanCellArea * bandCos;
     const cellShare =
       (candProjArea[k] / Math.max(1e-11, cellAreaSum[cellIdx])) * targetCellArea;
-    // 80% uniformized 2D spherical cranial coverage + 20% local projected area, modulated by smooth border fade
+    // 80% uniformized 2D spherical cranial coverage + 20% local projected area, modulated by smooth border fade & temple boost
     const densityFade = 0.16 + 0.84 * fade;
-    const w = (0.8 * cellShare + 0.2 * candProjArea[k]) * densityFade;
+    const w =
+      (0.8 * cellShare + 0.2 * candProjArea[k]) *
+      densityFade *
+      templeDensityBoost;
     weightTotal += w;
     cumWeights[k] = weightTotal;
   }
@@ -3329,8 +3768,8 @@ function traceScalpShortCoverageLayer(
     }
 
     const outStrandIdx = startStrandOffset + emitted;
-    // Thinner physical & stylized fiber caliber (~0.56x..0.64x of long hair -> ~0.06 mm vs ~0.10 mm)
-    strandWidthScales[outStrandIdx] = 0.54 + 0.1 * fade;
+    // Finer underlayer caliber (~0.66x..0.78x of terminal long hair -> ~0.066..0.078 mm at 0.10 mm base caliber, never hitting 0.04 mm floor)
+    strandWidthScales[outStrandIdx] = 0.66 + 0.12 * fade;
 
     const shadeJitter = 0.95 + 0.09 * shortRng();
     const rootCr = clamp(sampleCleanColors[activePos * 3] * shadeJitter, 0, 1);

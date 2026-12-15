@@ -146,12 +146,66 @@ export interface ChromaPigmentSample {
   cleanB: number;
   greenScore: number;
   spillScore: number;
+  accessoryScore: number;
 }
 
 /**
- * Evaluates perceptual chroma-key green dominance (`greenScore` for skin cutout)
- * and continuous melanin green-bleed contamination (`spillScore` for color compensation,
- * catching yellow-olive / chartreuse mixtures where `G <= R` on brown hair borders).
+ * Evaluates non-melanin cool accessory pigment dominance (`accessoryScore` in `0..1`,
+ * e.g. cyan, turquoise, teal, azure, royal blue, violet/magenta hair cuffs & ties)
+ * BEFORE chroma-key green cutout and green-spill compensation:
+ * - Natural hair melanin (black, chestnut, auburn, blonde, ash, silver/white) has `bs <= rs + 0.06` or low saturation.
+ * - Chroma-key green dummy skin has `gs >> bs` (`gs / bs > 1.70`).
+ * - Cool cyan/teal/blue/violet accessories have strong blue elevation over red (`bs > rs + 0.075`)
+ *   with high chromatic saturation and `gs / bs <= 1.62` (or purple/magenta `bs > gs + 0.10`).
+ */
+export function evaluateAccessoryChromaSrgb(
+  rs: number,
+  gs: number,
+  bs: number
+): number {
+  const maxC = Math.max(rs, gs, bs);
+  const minC = Math.min(rs, gs, bs);
+  const chroma = maxC - minC;
+  if (maxC < 0.07 || chroma < 0.075) return 0;
+  const sat = chroma / Math.max(0.07, maxC);
+  if (sat < 0.28) return 0;
+
+  // 1. Cyan / Teal / Turquoise / Azure / Blue band: B elevated over R, and G not overwhelmingly > B (unlike green bust skin)
+  let coolScore = 0;
+  const blueOverRed = bs - rs;
+  if (blueOverRed > 0.075) {
+    const gOverB = gs / Math.max(0.03, bs);
+    if (gOverB < 1.66) {
+      const greenSkinExclusion =
+        gOverB <= 1.34 ? 1 : Math.max(0, 1 - (gOverB - 1.34) / 0.32);
+      const satGate = Math.min(1, Math.max(0, (sat - 0.28) / 0.24));
+      const excessNorm = Math.min(1, (blueOverRed - 0.075) / 0.26);
+      // Boost true cyan/teal where both G and B sit well above R
+      const cyanBalance =
+        Math.min(gs, bs) > rs + 0.06
+          ? Math.min(1, (Math.min(gs, bs) - rs - 0.06) / 0.22)
+          : 0;
+      coolScore =
+        Math.max(excessNorm * 0.92, cyanBalance) *
+        satGate *
+        greenSkinExclusion;
+    }
+  }
+
+  // 2. Violet / Purple / Magenta band: B and R elevated over G with clear blue excess over green
+  let violetScore = 0;
+  if (bs > gs + 0.11 && rs > gs + 0.04 && bs > rs * 0.68) {
+    const satGate = Math.min(1, Math.max(0, (sat - 0.32) / 0.24));
+    violetScore = Math.min(1, ((bs - gs - 0.11) / 0.26) * satGate);
+  }
+
+  return Math.max(0, Math.min(1, Math.max(coolScore, violetScore)));
+}
+
+/**
+ * Evaluates non-melanin accessory dominance (`accessoryScore`), perceptual chroma-key green dominance
+ * (`greenScore` for skin cutout), and continuous melanin green-bleed contamination (`spillScore` for color
+ * compensation, catching yellow-olive / chartreuse mixtures where `G <= R` on brown hair borders).
  */
 export function evaluateChromaAndSpillSrgb(
   rs: number,
@@ -160,8 +214,20 @@ export function evaluateChromaAndSpillSrgb(
   rLin: number,
   gLin: number,
   bLin: number,
-  outScores: { greenScore: number; spillScore: number }
+  outScores: {
+    greenScore: number;
+    spillScore: number;
+    accessoryScore?: number;
+  }
 ): void {
+  const accessoryScore = evaluateAccessoryChromaSrgb(rs, gs, bs);
+  outScores.accessoryScore = accessoryScore;
+  // Suppress false green-skin / green-spill firing on cyan & turquoise cuffs evaluated before despill
+  const nonAccessoryGate =
+    accessoryScore > 0.08
+      ? Math.max(0, 1 - Math.min(1, (accessoryScore - 0.08) * 1.65))
+      : 1;
+
   const primaryExcess = Math.max(0, gs - Math.max(rs, bs));
   // Catch anti-aliased lime/chartreuse skin fringe where G >= 0.96*R and B is suppressed,
   // while keeping warm blonde/auburn/brown hair (where R > G * 1.04) at 0.00 skin penalty.
@@ -171,10 +237,9 @@ export function evaluateChromaAndSpillSrgb(
     const gate = Math.min(1, Math.max(0, (gs - rs * 0.95) / 0.1));
     limeFringe = Math.max(0, gs - rbBase) * 0.54 * gate;
   }
-  outScores.greenScore = Math.max(
-    primaryExcess,
-    Math.min(1, primaryExcess * 0.76 + limeFringe)
-  );
+  outScores.greenScore =
+    Math.max(primaryExcess, Math.min(1, primaryExcess * 0.76 + limeFringe)) *
+    nonAccessoryGate;
 
   // Natural hair melanin curve in linear RGB satisfies gLin <= ~0.53*rLin + 0.47*bLin
   // across black, brown, auburn, golden blonde, ash blonde, and neutral grey/white hair.
@@ -188,14 +253,15 @@ export function evaluateChromaAndSpillSrgb(
   const srgbOliveExcess =
     gs > bs + 0.05 ? Math.max(0, gs - (0.64 * rs + 0.36 * bs)) : 0;
 
-  outScores.spillScore = Math.min(
-    1,
-    Math.max(
-      outScores.greenScore * 1.35,
-      relLinSpill * 1.18,
-      srgbOliveExcess * 1.25
-    )
-  );
+  outScores.spillScore =
+    Math.min(
+      1,
+      Math.max(
+        outScores.greenScore * 1.35,
+        relLinSpill * 1.18,
+        srgbOliveExcess * 1.25
+      )
+    ) * nonAccessoryGate;
 }
 
 const UV_LOOKAHEAD_DIRS: readonly [number, number][] = [
@@ -211,9 +277,9 @@ const UV_LOOKAHEAD_DIRS: readonly [number, number][] = [
 const UV_LOOKAHEAD_RADII: readonly number[] = [4, 10, 18, 28];
 
 /**
- * Bilinearly samples true linear RGB pigment, computes perceptual chroma-key green score +
+ * Bilinearly samples true linear RGB pigment, computes accessory chroma + perceptual chroma-key green score +
  * olive/chartreuse spill score, and finds a clean multi-ring interior hair UV candidate
- * (skipping empty black UV-atlas padding gutters).
+ * (skipping empty black UV-atlas padding gutters and non-melanin accessory islands).
  */
 export function samplePigmentAndChroma(
   sampler: TexturePixelBuffer | null,
@@ -229,9 +295,10 @@ export function samplePigmentAndChroma(
     cleanB?: number;
     greenScore: number;
     spillScore?: number;
+    accessoryScore?: number;
   }
 ): void {
-  const scores = { greenScore: 0, spillScore: 0 };
+  const scores = { greenScore: 0, spillScore: 0, accessoryScore: 0 };
   if (!sampler || sampler.width < 1 || sampler.height < 1) {
     out.r = Number.isFinite(fallbackColor.r) ? fallbackColor.r : 0.43;
     out.g = Number.isFinite(fallbackColor.g) ? fallbackColor.g : 0.31;
@@ -242,6 +309,7 @@ export function samplePigmentAndChroma(
     evaluateChromaAndSpillSrgb(rs, gs, bs, out.r, out.g, out.b, scores);
     out.greenScore = scores.greenScore;
     out.spillScore = scores.spillScore;
+    out.accessoryScore = scores.accessoryScore;
     out.cleanR = out.r;
     out.cleanG = out.g;
     out.cleanB = out.b;
@@ -303,12 +371,14 @@ export function samplePigmentAndChroma(
   out.b = bLin;
   out.greenScore = scores.greenScore;
   out.spillScore = scores.spillScore;
+  out.accessoryScore = scores.accessoryScore;
 
   let cleanR = rLin;
   let cleanG = gLin;
   let cleanB = bLin;
 
-  if (scores.spillScore > 0.015) {
+  // Never run green-despill UV lookahead on non-melanin accessory texels (preserves cyan/blue cuffs verbatim)
+  if (scores.spillScore > 0.015 && scores.accessoryScore < 0.14) {
     let bestCost = scores.spillScore;
     const baseByteSum = rByte + gByte + bByte;
     const minValidByteSum = baseByteSum > 24 ? 16 : 4;
@@ -316,7 +386,7 @@ export function samplePigmentAndChroma(
       0.5,
       Math.min(2.0, Math.max(sampler.width, sampler.height) / 1024)
     );
-    const candScores = { greenScore: 0, spillScore: 0 };
+    const candScores = { greenScore: 0, spillScore: 0, accessoryScore: 0 };
 
     for (let ri = 0; ri < UV_LOOKAHEAD_RADII.length; ri++) {
       const step = Math.max(1, Math.round(UV_LOOKAHEAD_RADII[ri] * resScale));
@@ -350,6 +420,8 @@ export function samplePigmentAndChroma(
           nBLin,
           candScores
         );
+        // Reject accessory texels (e.g. cyan cuffs) as despill candidates for melanin hair
+        if (candScores.accessoryScore > 0.12) continue;
         const cost = candScores.spillScore + distPenalty;
         if (cost < bestCost) {
           bestCost = cost;

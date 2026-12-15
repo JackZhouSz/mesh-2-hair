@@ -11,9 +11,12 @@ import type {
 import {
   ChaosHairSimulator,
   Mesh2HairPipeline,
+  TargetTopologyMismatchError,
   applyBrushSculptDab,
+  applyReferenceAlignmentToObject3D,
   applyScissorsCutStroke,
   captureStrandSculptSnapshot,
+  computeReferenceToSourceAlignment,
   countActiveStrands,
   countStrandsByGroomGroup,
   createCoordinateTransformer,
@@ -23,11 +26,14 @@ import {
   createGroomExportFilter,
   createStylizedHairMaterial,
   isIdentityGroomExportTransform,
+  mapReferencePointToSourceSpace,
   resolveExportGroupIdList,
   resolveGenerationMethod,
   sanitizeGroomExportTransform,
+  sanitizeReferenceOverlayAdjustment,
   updateHairBufferGeometryFromCloud,
   updateHairShaderUniforms,
+  type CanonicalLod0HeadMesh,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
   type GroomExportBoundsCm,
@@ -39,16 +45,24 @@ import {
   type HairShaderConfig,
   type Mesh2HairPipelineConfig,
   type PipelineRunOptions,
+  type ReferenceOverlayAdjustment,
+  type ReferenceToSourceAlignment,
   type SculptViewportContext,
   type SerializedHairCurveDocument,
+  type SerializedReferenceRootAnchorSet,
   type StrandSculptSnapshot,
   type StylizedHairMaterial,
+  type TargetHeadSurface,
+  type TargetImportFrame,
+  type TopologyCompatibilityResult,
 } from './mesh2hair';
 import type {
+  BlenderMetaHumanZipResult,
   ExportPreviewConfig,
   HairViewportSettings,
   Mesh2HairPluginCallbacks,
   Mesh2HairPluginController,
+  ReferenceHeadSummary,
   SemanticBrushConfig,
   TargetHeadSummary,
   WizardStepId,
@@ -73,6 +87,9 @@ const _sculptCamPos = new THREE.Vector3();
 const _sculptCamFwd = new THREE.Vector3();
 const _sculptCamRight = new THREE.Vector3();
 const _sculptCamUp = new THREE.Vector3();
+const _focusLocalBox = new THREE.Box3();
+const _focusScratchBox = new THREE.Box3();
+const _focusPt = new THREE.Vector3();
 
 const ZONE_BRUSH_COLORS: Record<number, [number, number, number]> = {
   '-1': [0.55, 0.62, 0.75], // Auto
@@ -228,12 +245,36 @@ class Mesh2HairPluginRuntime
   private exportPreviewAxesLines: THREE.LineSegments;
   private exportPreviewAxesMaterial: THREE.LineBasicNodeMaterial;
   private targetHeadPreviewContainer: THREE.Group;
+  private sourceCompareContainer: THREE.Group;
   private targetGltfLoader = new GLTFLoader();
   private targetHeadSummary: TargetHeadSummary | null = null;
+  private rawTargetHeadScene: THREE.Object3D | null = null;
   private targetHeadVersion = 0;
   private framedTargetHeadVersion = -1;
+  private framedTargetHasHair = false;
+  private framedExportPreviewActive = false;
   private isNativeTargetFramingActive = false;
   private isClosePhysicalInspectionActive = false;
+
+  // Reference MetaHuman LOD0 Head Overlay & Ear/Crown Alignment Markers (in normalized source space)
+  private referenceOverlayGroup: THREE.Group;
+  private referenceOverlayMeshWrapper: THREE.Group;
+  private referenceOverlayMaterial: THREE.MeshStandardNodeMaterial;
+  private referenceLandmarkGroup: THREE.Group;
+  private referenceEarLeftMesh: THREE.Mesh;
+  private referenceEarRightMesh: THREE.Mesh;
+  private referenceCrownMesh: THREE.Mesh;
+  private referenceEarMarkerGeo: THREE.SphereGeometry;
+  private referenceCrownMarkerGeo: THREE.SphereGeometry;
+  private referenceEarMarkerMat: THREE.MeshBasicNodeMaterial;
+  private referenceCrownMarkerMat: THREE.MeshBasicNodeMaterial;
+  private referenceAxisLines: THREE.LineSegments;
+  private referenceAxisLinesMat: THREE.LineBasicNodeMaterial;
+  private referenceOverlayVisible = false;
+  private referenceHeadSummary: ReferenceHeadSummary | null = null;
+  private referenceHeadVersion = 0;
+  private rawReferenceHeadScene: THREE.Object3D | null = null;
+  private rawReferenceHeadBytes: Uint8Array | null = null;
 
   // Blender-style Tab Edit Mode: Editable 3D Growth Root Nodes + Parting Curve + Gizmo Anchor
   private rootEditGroup: THREE.Group;
@@ -268,6 +309,7 @@ class Mesh2HairPluginRuntime
     enabled: false,
     showGuides: true,
     showTargetHead: true,
+    compareSource: false,
     transform: createDefaultGroomExportTransform(),
     filter: createGroomExportFilter('allHair'),
   };
@@ -316,7 +358,15 @@ class Mesh2HairPluginRuntime
   private lastDragClientY = 0;
 
   private get isHairStep(): boolean {
-    return this.wizardStep === 'shape' || this.wizardStep === 'simulation';
+    return (
+      this.wizardStep === 'shape' ||
+      this.wizardStep === 'export' ||
+      this.wizardStep === 'simulation'
+    );
+  }
+
+  private get isExportPreviewStep(): boolean {
+    return this.wizardStep === 'export' || this.wizardStep === 'simulation';
   }
 
   constructor(
@@ -373,6 +423,11 @@ class Mesh2HairPluginRuntime
     this.targetHeadPreviewContainer.name = 'MetaHumanTargetHeadPreview';
     this.targetHeadPreviewContainer.visible = false;
     this.exportPreviewGroup.add(this.targetHeadPreviewContainer);
+
+    this.sourceCompareContainer = new THREE.Group();
+    this.sourceCompareContainer.name = 'ExportSourceComparePreview';
+    this.sourceCompareContainer.visible = false;
+    this.exportPreviewGroup.add(this.sourceCompareContainer);
 
     this.exportPreviewGuidesMaterial = new THREE.LineBasicNodeMaterial({
       vertexColors: true,
@@ -541,6 +596,77 @@ class Mesh2HairPluginRuntime
     this.colliderLines.visible = false;
     ctx.subjectRoot.add(this.colliderLines);
 
+    // Reference MetaHuman LOD0 Head Overlay & Ear/Crown Alignment Markers
+    this.referenceOverlayGroup = new THREE.Group();
+    this.referenceOverlayGroup.name = 'ReferenceMetaHumanOverlayGroup';
+    this.referenceOverlayGroup.visible = false;
+    ctx.subjectRoot.add(this.referenceOverlayGroup);
+
+    this.referenceOverlayMaterial = new THREE.MeshStandardNodeMaterial({
+      color: '#38bdf8',
+      roughness: 0.38,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.46,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.referenceOverlayMeshWrapper = new THREE.Group();
+    this.referenceOverlayMeshWrapper.name = 'ReferenceMetaHumanMeshWrapper';
+    this.referenceOverlayGroup.add(this.referenceOverlayMeshWrapper);
+
+    this.referenceLandmarkGroup = new THREE.Group();
+    this.referenceLandmarkGroup.name = 'ReferenceAnatomicalLandmarks';
+    this.referenceOverlayGroup.add(this.referenceLandmarkGroup);
+
+    this.referenceEarMarkerGeo = new THREE.SphereGeometry(0.012, 16, 12);
+    this.referenceCrownMarkerGeo = new THREE.SphereGeometry(0.014, 16, 12);
+    this.referenceEarMarkerMat = new THREE.MeshBasicNodeMaterial({
+      color: '#38bdf8',
+      depthTest: false,
+      transparent: true,
+      opacity: 0.96,
+    });
+    this.referenceCrownMarkerMat = new THREE.MeshBasicNodeMaterial({
+      color: '#f58220',
+      depthTest: false,
+      transparent: true,
+      opacity: 0.96,
+    });
+    this.referenceEarLeftMesh = new THREE.Mesh(
+      this.referenceEarMarkerGeo,
+      this.referenceEarMarkerMat
+    );
+    this.referenceEarLeftMesh.renderOrder = 18;
+    this.referenceEarRightMesh = new THREE.Mesh(
+      this.referenceEarMarkerGeo,
+      this.referenceEarMarkerMat
+    );
+    this.referenceEarRightMesh.renderOrder = 18;
+    this.referenceCrownMesh = new THREE.Mesh(
+      this.referenceCrownMarkerGeo,
+      this.referenceCrownMarkerMat
+    );
+    this.referenceCrownMesh.renderOrder = 18;
+    this.referenceLandmarkGroup.add(
+      this.referenceEarLeftMesh,
+      this.referenceEarRightMesh,
+      this.referenceCrownMesh
+    );
+
+    this.referenceAxisLinesMat = new THREE.LineBasicNodeMaterial({
+      vertexColors: true,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.85,
+    });
+    this.referenceAxisLines = new THREE.LineSegments(
+      new THREE.BufferGeometry(),
+      this.referenceAxisLinesMat
+    );
+    this.referenceAxisLines.renderOrder = 17;
+    this.referenceLandmarkGroup.add(this.referenceAxisLines);
+
     this.rootEditGroup = new THREE.Group();
     this.rootEditGroup.name = 'GrowthRootEditNodes';
     this.rootEditGroup.visible = false;
@@ -621,19 +747,24 @@ class Mesh2HairPluginRuntime
     this.callbacks.onManualBrushChange?.(0, 0);
 
     this.clearOriginalContainer();
+    this.clearSourceCompareContainer();
     const isSoftware = this.ctx.isSoftwareRasterizer();
-    const previewClone = analyzed.normalizedSourceGroup.clone(true);
-    previewClone.traverse((child) => {
-      if (child instanceof THREE.Mesh && child.material) {
-        const clonedMat = Array.isArray(child.material)
-          ? child.material.map((m: THREE.Material) => m.clone())
-          : child.material.clone();
-        child.material = clonedMat;
-        child.castShadow = !isSoftware;
-        child.receiveShadow = true;
-      }
-    });
-    this.originalContainer.add(previewClone);
+    const cloneNormalizedGroup = (): THREE.Object3D => {
+      const cloned = analyzed.normalizedSourceGroup.clone(true);
+      cloned.traverse((child) => {
+        if (child instanceof THREE.Mesh && child.material) {
+          const clonedMat = Array.isArray(child.material)
+            ? child.material.map((m: THREE.Material) => m.clone())
+            : child.material.clone();
+          child.material = clonedMat;
+          child.castShadow = !isSoftware;
+          child.receiveShadow = true;
+        }
+      });
+      return cloned;
+    };
+    this.originalContainer.add(cloneNormalizedGroup());
+    this.sourceCompareContainer.add(cloneNormalizedGroup());
 
     this.executePipelineRun(this.currentConfig, {
       forceSegment: true,
@@ -644,7 +775,7 @@ class Mesh2HairPluginRuntime
   public onTick(dt: number): boolean {
     if (
       this.physicsConfig.enabled &&
-      !(this.wizardStep === 'simulation' && this.exportPreview.enabled) &&
+      !(this.isExportPreviewStep && this.exportPreview.enabled) &&
       this.simulator.isBound()
     ) {
       this.simulator.stepGpu(dt, this.physicsConfig, this.hairMaterial);
@@ -1029,6 +1160,11 @@ class Mesh2HairPluginRuntime
 
       if (this.sculptStrokeMutated && cloud) {
         this.hasSculptEdits = true;
+        if (this.pipeline.getReferenceHead()) {
+          this.pipeline.rebakeReferenceAnchors();
+          this.refreshReferenceSummaryFromPipeline();
+          this.referenceHeadVersion++;
+        }
         this.rebindSimulatorAfterSculpt();
         this.emitCurrentStats();
         this.callbacks.onSculptCommit?.(captureStrandSculptSnapshot(cloud));
@@ -1627,7 +1763,7 @@ class Mesh2HairPluginRuntime
       this.currentConfig.geometry
     );
     this.simulator.restoreRestGpu(this.hairMaterial, this.mannequinMesh);
-    if (this.wizardStep === 'simulation' && this.exportPreview.enabled) {
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
       this.syncExportPreviewGeometryAndTransform();
     }
   }
@@ -1729,6 +1865,344 @@ class Mesh2HairPluginRuntime
     this.ctx.requestRender();
   }
 
+  public async loadReferenceHeadFromFile(
+    file: File
+  ): Promise<ReferenceHeadSummary> {
+    const buffer = await file.arrayBuffer();
+    return this.loadReferenceHeadFromBytes(buffer, file.name);
+  }
+
+  public async loadReferenceHeadFromBytes(
+    bytes: ArrayBuffer | Uint8Array,
+    name: string,
+    adjustment?: Partial<ReferenceOverlayAdjustment> | null
+  ): Promise<ReferenceHeadSummary> {
+    const u8 =
+      bytes instanceof Uint8Array
+        ? new Uint8Array(bytes)
+        : new Uint8Array(bytes);
+    const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      this.targetGltfLoader.parse(ab, '', resolve, reject);
+    });
+    const summary = this.setReferenceHeadObject(
+      gltf.scene,
+      name,
+      adjustment,
+      u8
+    );
+    if (!summary) {
+      throw new Error('Reference GLB contains no valid mesh triangles.');
+    }
+    return summary;
+  }
+
+  public setReferenceHeadObject(
+    rawRoot: THREE.Object3D | null,
+    name = 'metahuman-head.glb',
+    adjustment?: Partial<ReferenceOverlayAdjustment> | null,
+    rawBytes?: Uint8Array | null
+  ): ReferenceHeadSummary | null {
+    this.clearReferenceOverlayContainer();
+
+    if (!rawRoot) {
+      this.rawReferenceHeadScene = null;
+      this.rawReferenceHeadBytes = null;
+      this.pipeline.setReferenceHead(null);
+      this.referenceHeadSummary = null;
+      this.referenceOverlayVisible = false;
+      this.referenceHeadVersion++;
+      this.exportPreviewGeoKey = '';
+      if (this.isExportPreviewStep && this.exportPreview.enabled) {
+        this.syncExportPreviewGeometryAndTransform();
+      }
+      this.applyDisplayVisibilityAndClipping();
+      this.ctx.requestRender();
+      return null;
+    }
+
+    if (adjustment !== undefined) {
+      this.pipeline.setReferenceOverlayAdjustment(adjustment);
+    }
+
+    const refSurface = this.pipeline.setReferenceHead(rawRoot, name);
+    if (!refSurface) {
+      this.rawReferenceHeadScene = null;
+      this.rawReferenceHeadBytes = null;
+      this.referenceHeadSummary = null;
+      return null;
+    }
+
+    this.rawReferenceHeadScene = rawRoot;
+    this.rawReferenceHeadBytes = rawBytes ?? null;
+
+    const overlayClone = rawRoot.clone(true);
+    overlayClone.traverse((child) => {
+      if (child instanceof THREE.Mesh) {
+        child.material = this.referenceOverlayMaterial;
+        child.renderOrder = 9;
+        child.castShadow = false;
+        child.receiveShadow = false;
+        child.frustumCulled = false;
+      }
+    });
+    this.referenceOverlayMeshWrapper.add(overlayClone);
+
+    this.refreshReferenceSummaryFromPipeline();
+    this.syncReferenceOverlayVisualTransform();
+    this.referenceHeadVersion++;
+    this.exportPreviewGeoKey = '';
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
+      this.syncExportPreviewGeometryAndTransform();
+    }
+    this.applyDisplayVisibilityAndClipping();
+    this.ctx.requestRender();
+    return this.referenceHeadSummary;
+  }
+
+  public useTargetHeadAsReference(): ReferenceHeadSummary | null {
+    if (!this.rawTargetHeadScene || !this.targetHeadSummary) return null;
+    return this.setReferenceHeadObject(
+      this.rawTargetHeadScene.clone(true),
+      this.targetHeadSummary.name
+    );
+  }
+
+  public useReferenceHeadAsTarget(): TargetHeadSummary | null {
+    if (!this.rawReferenceHeadScene || !this.referenceHeadSummary) return null;
+    this.referenceOverlayVisible = false;
+    return this.setTargetHeadObject(
+      this.rawReferenceHeadScene.clone(true),
+      this.referenceHeadSummary.name
+    );
+  }
+
+  public clearReferenceHead(): void {
+    this.setReferenceHeadObject(null);
+  }
+
+  public getReferenceHeadSummary(): ReferenceHeadSummary | null {
+    this.refreshReferenceSummaryFromPipeline();
+    return this.referenceHeadSummary;
+  }
+
+  public getReferenceHeadBytes(): Uint8Array | null {
+    return this.rawReferenceHeadBytes;
+  }
+
+  public setReferenceOverlayVisible(visible: boolean): void {
+    const canShow = this.referenceOverlayMeshWrapper.children.length > 0;
+    const next = Boolean(visible) && canShow;
+    if (this.referenceOverlayVisible === next) return;
+    this.referenceOverlayVisible = next;
+    if (next) {
+      this.syncReferenceOverlayVisualTransform();
+    }
+    this.applyDisplayVisibilityAndClipping();
+    this.ctx.requestRender();
+  }
+
+  public isReferenceOverlayVisible(): boolean {
+    return (
+      this.referenceOverlayVisible &&
+      this.referenceOverlayMeshWrapper.children.length > 0
+    );
+  }
+
+  public previewReferenceOverlayAdjustment(
+    adjustment: Partial<ReferenceOverlayAdjustment> | null
+  ): void {
+    const refHead = this.pipeline.getReferenceHead();
+    const surface = this.pipeline.getSurface();
+    const volume = this.pipeline.getVolume();
+    if (!refHead || !surface || !volume) return;
+    const cleanAdj = sanitizeReferenceOverlayAdjustment(adjustment);
+    const alignment = computeReferenceToSourceAlignment(
+      refHead,
+      surface,
+      volume,
+      cleanAdj
+    );
+    this.applyAlignmentToReferenceOverlayVisuals(refHead, alignment);
+    this.ctx.requestRender();
+  }
+
+  public setReferenceOverlayAdjustment(
+    adjustment: Partial<ReferenceOverlayAdjustment> | null
+  ): ReferenceHeadSummary | null {
+    this.pipeline.setReferenceOverlayAdjustment(adjustment);
+    this.refreshReferenceSummaryFromPipeline();
+    this.syncReferenceOverlayVisualTransform();
+    this.referenceHeadVersion++;
+    this.exportPreviewGeoKey = '';
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
+      this.syncExportPreviewGeometryAndTransform();
+    }
+    this.applyDisplayVisibilityAndClipping();
+    this.ctx.requestRender();
+    return this.referenceHeadSummary;
+  }
+
+  public getReferenceOverlayAdjustment(): ReferenceOverlayAdjustment {
+    return this.pipeline.getReferenceOverlayAdjustment();
+  }
+
+  public getSerializedReferenceAnchors(): SerializedReferenceRootAnchorSet | null {
+    return this.pipeline.getSerializedReferenceAnchors();
+  }
+
+  public setSerializedReferenceAnchors(
+    doc: SerializedReferenceRootAnchorSet | null
+  ): ReferenceHeadSummary | null {
+    if (doc) {
+      const existingRef = this.pipeline.getReferenceHead();
+      if (
+        existingRef &&
+        existingRef.indexBufferHash !== doc.referenceTopologyHash
+      ) {
+        this.clearReferenceOverlayContainer();
+        this.rawReferenceHeadScene = null;
+        this.rawReferenceHeadBytes = null;
+        this.pipeline.setReferenceHead(null);
+        this.referenceOverlayVisible = false;
+      }
+    }
+    this.pipeline.setSerializedReferenceAnchors(doc);
+    this.refreshReferenceSummaryFromPipeline();
+    this.syncReferenceOverlayVisualTransform();
+    this.referenceHeadVersion++;
+    this.exportPreviewGeoKey = '';
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
+      this.syncExportPreviewGeometryAndTransform();
+    }
+    this.applyDisplayVisibilityAndClipping();
+    this.ctx.requestRender();
+    return this.referenceHeadSummary;
+  }
+
+  public getTopologyCompatibility(): TopologyCompatibilityResult | null {
+    return this.pipeline.verifyCurrentTargetTopology();
+  }
+
+  private refreshReferenceSummaryFromPipeline(): void {
+    const refSurface = this.pipeline.getReferenceHead();
+    const anchors = this.pipeline.getReferenceAnchors();
+    if (refSurface) {
+      this.referenceHeadSummary = {
+        name: refSurface.name,
+        meshName: refSurface.meshName,
+        triangleCount: refSurface.triangleCount,
+        vertexCount: refSurface.vertexCount,
+        hasMeshUVs: refSurface.hasMeshUVs,
+        detectedUnit: refSurface.unitLabel,
+        topologyHash: refSurface.indexBufferHash,
+        anchoredScalpCount: anchors?.anchoredScalpCount ?? 0,
+        totalStrands: anchors?.strandCount ?? 0,
+        isPersistedAnchorsOnly: false,
+      };
+    } else if (anchors) {
+      this.referenceHeadSummary = {
+        name: anchors.referenceName,
+        meshName: anchors.referenceMeshName,
+        triangleCount: anchors.referenceTriangleCount,
+        vertexCount: anchors.referenceVertexCount,
+        hasMeshUVs: true,
+        detectedUnit: 'm',
+        topologyHash: anchors.referenceTopologyHash,
+        anchoredScalpCount: anchors.anchoredScalpCount,
+        totalStrands: anchors.strandCount,
+        isPersistedAnchorsOnly: true,
+      };
+    } else {
+      this.referenceHeadSummary = null;
+    }
+  }
+
+  private syncReferenceOverlayVisualTransform(): void {
+    const refHead = this.pipeline.getReferenceHead();
+    const alignment = this.pipeline.getReferenceAlignment();
+    if (!refHead || !alignment) {
+      this.referenceLandmarkGroup.visible = false;
+      return;
+    }
+    this.applyAlignmentToReferenceOverlayVisuals(refHead, alignment);
+  }
+
+  private applyAlignmentToReferenceOverlayVisuals(
+    refHead: CanonicalLod0HeadMesh,
+    alignment: ReferenceToSourceAlignment
+  ): void {
+    applyReferenceAlignmentToObject3D(
+      this.referenceOverlayMeshWrapper,
+      alignment
+    );
+    const lm = alignment.referenceLandmarks;
+    const leftEarSrc = mapReferencePointToSourceSpace(
+      alignment,
+      lm.leftEarCenter[0],
+      lm.leftEarCenter[1],
+      lm.leftEarCenter[2]
+    );
+    const rightEarSrc = mapReferencePointToSourceSpace(
+      alignment,
+      lm.rightEarCenter[0],
+      lm.rightEarCenter[1],
+      lm.rightEarCenter[2]
+    );
+    const crownSrc = mapReferencePointToSourceSpace(
+      alignment,
+      lm.crownApex[0],
+      lm.crownApex[1],
+      lm.crownApex[2]
+    );
+    const earMidSrc: [number, number, number] = [
+      (leftEarSrc[0] + rightEarSrc[0]) * 0.5,
+      (leftEarSrc[1] + rightEarSrc[1]) * 0.5,
+      (leftEarSrc[2] + rightEarSrc[2]) * 0.5,
+    ];
+
+    this.referenceEarLeftMesh.position.set(
+      leftEarSrc[0],
+      leftEarSrc[1],
+      leftEarSrc[2]
+    );
+    this.referenceEarRightMesh.position.set(
+      rightEarSrc[0],
+      rightEarSrc[1],
+      rightEarSrc[2]
+    );
+    this.referenceCrownMesh.position.set(crownSrc[0], crownSrc[1], crownSrc[2]);
+
+    const positions = new Float32Array([
+      leftEarSrc[0],
+      leftEarSrc[1],
+      leftEarSrc[2],
+      rightEarSrc[0],
+      rightEarSrc[1],
+      rightEarSrc[2],
+      earMidSrc[0],
+      earMidSrc[1],
+      earMidSrc[2],
+      crownSrc[0],
+      crownSrc[1],
+      crownSrc[2],
+    ]);
+    const colors = new Float32Array([
+      0.22, 0.74, 0.97,
+      0.22, 0.74, 0.97,
+      0.96, 0.51, 0.13,
+      0.96, 0.51, 0.13,
+    ]);
+    const prevGeo = this.referenceAxisLines.geometry;
+    const nextGeo = new THREE.BufferGeometry();
+    nextGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    nextGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.referenceAxisLines.geometry = nextGeo;
+    prevGeo.dispose();
+
+    this.referenceLandmarkGroup.visible = refHead.triangleCount > 0;
+  }
+
   public async loadTargetHeadFromFile(file: File): Promise<TargetHeadSummary> {
     const buffer = await file.arrayBuffer();
     const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
@@ -1748,11 +2222,12 @@ class Mesh2HairPluginRuntime
     this.clearTargetHeadContainer();
 
     if (!rawRoot) {
+      this.rawTargetHeadScene = null;
       this.pipeline.setTargetHead(null);
       this.targetHeadSummary = null;
       this.targetHeadVersion++;
       this.exportPreviewGeoKey = '';
-      if (this.wizardStep === 'simulation' && this.exportPreview.enabled) {
+      if (this.isExportPreviewStep && this.exportPreview.enabled) {
         this.syncExportPreviewGeometryAndTransform();
       }
       this.applyDisplayVisibilityAndClipping();
@@ -1762,18 +2237,21 @@ class Mesh2HairPluginRuntime
 
     const targetSurface = this.pipeline.setTargetHead(rawRoot, name);
     if (!targetSurface) {
+      this.rawTargetHeadScene = null;
       this.targetHeadSummary = null;
       return null;
     }
 
+    this.rawTargetHeadScene = rawRoot;
     this.targetHeadSummary = {
       name: targetSurface.name,
-      triangleCount: targetSurface.triangleCount,
+      triangleCount: targetSurface.canonicalLod0.triangleCount,
       scalpTriangleCount: targetSurface.scalpTriangleCount,
       hasMeshUVs: targetSurface.hasMeshUVs,
       detectedUnit: targetSurface.unitLabel,
       boundsMin: [...targetSurface.boundsMin],
       boundsMax: [...targetSurface.boundsMax],
+      topologyHash: targetSurface.canonicalLod0.indexBufferHash,
     };
 
     // Clone rawRoot in its untouched native coordinates (zero re-centering or rescaling)
@@ -1791,9 +2269,12 @@ class Mesh2HairPluginRuntime
     });
     this.targetHeadPreviewContainer.add(previewClone);
 
+    // Switch off normalized reference overlay so fitted target preview frames cleanly
+    this.referenceOverlayVisible = false;
+
     this.targetHeadVersion++;
     this.exportPreviewGeoKey = '';
-    if (this.wizardStep === 'simulation' && this.exportPreview.enabled) {
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
       this.syncExportPreviewGeometryAndTransform();
     }
     this.applyDisplayVisibilityAndClipping();
@@ -1809,13 +2290,33 @@ class Mesh2HairPluginRuntime
     return this.targetHeadSummary;
   }
 
+  public setTargetImportFrame(frame: TargetImportFrame): void {
+    if (this.pipeline.getTargetImportFrame() === frame) return;
+    this.pipeline.setTargetImportFrame(frame);
+    this.exportPreviewGeoKey = '';
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
+      this.syncExportPreviewGeometryAndTransform();
+    }
+    this.ctx.requestRender();
+  }
+
+  public getTargetImportFrame(): TargetImportFrame {
+    return this.pipeline.getTargetImportFrame();
+  }
+
   public setExportPreview(config: ExportPreviewConfig): void {
     const cleanTransform = sanitizeGroomExportTransform(config.transform);
     const wasEnabled = this.exportPreview.enabled;
+    if (config.targetImportFrame) {
+      this.pipeline.setTargetImportFrame(config.targetImportFrame);
+    }
     this.exportPreview = {
       enabled: Boolean(config.enabled),
       showGuides: Boolean(config.showGuides),
       showTargetHead: config.showTargetHead ?? true,
+      compareSource: Boolean(config.compareSource),
+      targetImportFrame:
+        config.targetImportFrame ?? this.pipeline.getTargetImportFrame(),
       transform: cleanTransform,
       filter: { ...config.filter },
     };
@@ -1824,7 +2325,7 @@ class Mesh2HairPluginRuntime
       this.simulator.restoreRestGpu(this.hairMaterial, this.mannequinMesh);
     }
 
-    if (this.wizardStep === 'simulation' && this.exportPreview.enabled) {
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
       this.syncExportPreviewGeometryAndTransform();
     }
 
@@ -1836,21 +2337,35 @@ class Mesh2HairPluginRuntime
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): GroomExportBoundsCm | null {
-    return this.pipeline.computeUE5ExportBoundsCm(
-      exportFilter ?? this.exportPreview.filter,
-      exportTransform ?? this.exportPreview.transform
-    );
+    try {
+      return this.pipeline.computeUE5ExportBoundsCm(
+        exportFilter ?? this.exportPreview.filter,
+        exportTransform ?? this.exportPreview.transform
+      );
+    } catch (err) {
+      if (err instanceof TargetTopologyMismatchError) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   public getPhysicalExportMetrics(
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): GroomPhysicalExportMetrics | null {
-    return this.pipeline.getPhysicalExportMetrics(
-      this.currentConfig.geometry,
-      exportFilter ?? this.exportPreview.filter,
-      exportTransform ?? this.exportPreview.transform
-    );
+    try {
+      return this.pipeline.getPhysicalExportMetrics(
+        this.currentConfig.geometry,
+        exportFilter ?? this.exportPreview.filter,
+        exportTransform ?? this.exportPreview.transform
+      );
+    } catch (err) {
+      if (err instanceof TargetTopologyMismatchError) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   private syncExportPreviewGeometryAndTransform(): void {
@@ -1870,9 +2385,12 @@ class Mesh2HairPluginRuntime
     const nextGeoKey = [
       this.exportPreviewStrandsVersion,
       this.targetHeadVersion,
+      this.referenceHeadVersion,
+      this.pipeline.getTargetImportFrame(),
       groupKey,
       geoCfg.strandWidth.toFixed(6),
       (geoCfg.facialStrandWidth ?? 0.0042).toFixed(6),
+      (geoCfg.physicalFiberDiameterMm ?? 0.1).toFixed(5),
       (geoCfg.tipTaperPower ?? 0.68).toFixed(4),
       tform.scale.toFixed(5),
       tform.offsetXCm.toFixed(4),
@@ -1883,15 +2401,30 @@ class Mesh2HairPluginRuntime
     if (nextGeoKey !== this.exportPreviewGeoKey) {
       this.exportPreviewGeoKey = nextGeoKey;
 
-      const built = this.pipeline.buildPhysicalExportPreviewGeometries(
-        this.currentConfig.geometry,
-        this.exportPreview.filter,
-        tform
-      );
+      let built: ReturnType<
+        Mesh2HairPipeline['buildPhysicalExportPreviewGeometries']
+      > = null;
+      try {
+        built = this.pipeline.buildPhysicalExportPreviewGeometries(
+          this.currentConfig.geometry,
+          this.exportPreview.filter,
+          tform
+        );
+      } catch (err) {
+        if (!(err instanceof TargetTopologyMismatchError)) {
+          throw err;
+        }
+        built = null;
+      }
 
       const prevHairGeo = this.exportPreviewHairMesh.geometry;
       this.exportPreviewHairMesh.geometry =
         built?.hairGeometry ?? new THREE.BufferGeometry();
+      const nextHairPos =
+        this.exportPreviewHairMesh.geometry.getAttribute('position');
+      if (nextHairPos && nextHairPos.count > 0) {
+        this.exportPreviewHairMesh.geometry.computeBoundingBox();
+      }
       prevHairGeo.dispose();
 
       const prevGuidesGeo = this.exportPreviewGuidesLines.geometry;
@@ -1916,14 +2449,89 @@ class Mesh2HairPluginRuntime
       prevAxesGeo.dispose();
     }
 
+    this.syncSourceCompareTransform();
+
     // Physical preview geometry already has exact preview/native-target coordinates baked in
+    const comparingSource =
+      Boolean(this.exportPreview.compareSource) &&
+      this.sourceCompareContainer.children.length > 0;
     this.exportPreviewGroup.scale.setScalar(1);
     this.exportPreviewGroup.position.set(0, 0, 0);
-    this.exportPreviewGuidesLines.visible = this.exportPreview.showGuides;
+    this.sourceCompareContainer.visible = comparingSource;
+    this.exportPreviewHairMesh.visible = !comparingSource;
+    this.exportPreviewGuidesLines.visible =
+      !comparingSource && this.exportPreview.showGuides;
     this.exportPreviewAxesLines.visible =
-      !targetHead && !isIdentityGroomExportTransform(tform);
+      !comparingSource &&
+      !targetHead &&
+      !isIdentityGroomExportTransform(tform);
     this.targetHeadPreviewContainer.visible =
-      Boolean(targetHead) && (this.exportPreview.showTargetHead ?? true);
+      !comparingSource &&
+      Boolean(targetHead) &&
+      (this.exportPreview.showTargetHead ?? true);
+  }
+
+  private syncSourceCompareTransform(): void {
+    const targetHead = this.pipeline.getTargetHead();
+    const volume = this.pipeline.getVolume();
+    const tform = sanitizeGroomExportTransform(this.exportPreview.transform);
+
+    if (targetHead && volume) {
+      const sem = volume.semantics;
+      const srcRadSum = Math.max(
+        1e-4,
+        sem.craniumRadii[0] + sem.craniumRadii[1] + sem.craniumRadii[2]
+      );
+      const tgtRadSum =
+        targetHead.cranRadii[0] +
+        targetHead.cranRadii[1] +
+        targetHead.cranRadii[2];
+      const s = (tgtRadSum / srcRadSum) * tform.scale;
+      const rotY = targetHead.forwardSignZ === -1 ? Math.PI : 0;
+      const cosY = Math.cos(rotY);
+      const sinY = Math.sin(rotY);
+      const cx = sem.craniumCenter[0] * s;
+      const cy = sem.craniumCenter[1] * s;
+      const cz = sem.craniumCenter[2] * s;
+      const rx = cx * cosY + cz * sinY;
+      const rz = -cx * sinY + cz * cosY;
+
+      const cmToUnit = 1 / Math.max(1e-4, targetHead.unitToCm);
+      const offX = -tform.offsetYCm * cmToUnit * targetHead.forwardSignZ;
+      const offY = tform.offsetZCm * cmToUnit;
+      const offZ = tform.offsetXCm * cmToUnit * targetHead.forwardSignZ;
+
+      this.sourceCompareContainer.scale.setScalar(s);
+      this.sourceCompareContainer.rotation.set(0, rotY, 0);
+      this.sourceCompareContainer.position.set(
+        targetHead.cranCenter[0] - rx + offX,
+        targetHead.cranCenter[1] - cy + offY,
+        targetHead.cranCenter[2] - rz + offZ
+      );
+      return;
+    }
+
+    if (!isIdentityGroomExportTransform(tform)) {
+      const xf = createCoordinateTransformer(
+        'ue5MetaHumanCentimeters',
+        volume,
+        tform
+      );
+      const [p0x, p0y, p0z] = xf.pivotThree;
+      const [p1x, p1y, p1z] = xf.transformPointToThreePreview(p0x, p0y, p0z);
+      this.sourceCompareContainer.scale.setScalar(tform.scale);
+      this.sourceCompareContainer.rotation.set(0, 0, 0);
+      this.sourceCompareContainer.position.set(
+        p1x - p0x * tform.scale,
+        p1y - p0y * tform.scale,
+        p1z - p0z * tform.scale
+      );
+      return;
+    }
+
+    this.sourceCompareContainer.scale.setScalar(1);
+    this.sourceCompareContainer.rotation.set(0, 0, 0);
+    this.sourceCompareContainer.position.set(0, 0, 0);
   }
 
   public updatePipelineConfig(
@@ -2150,6 +2758,9 @@ class Mesh2HairPluginRuntime
         this.resolveActiveChromaDespill(config)
       );
       this.syncRootAndOverlayVisuals(segOut.volume);
+      this.refreshReferenceSummaryFromPipeline();
+      this.syncReferenceOverlayVisualTransform();
+      this.referenceHeadVersion++;
       this.applyDisplayVisibilityAndClipping();
       this.emitCurrentStats();
       this.ctx.requestRender();
@@ -2184,6 +2795,9 @@ class Mesh2HairPluginRuntime
     }
 
     this.exportPreviewStrandsVersion++;
+    this.referenceHeadVersion++;
+    this.refreshReferenceSummaryFromPipeline();
+    this.syncReferenceOverlayVisualTransform();
     this.mannequinMesh.position.set(0, 0, 0);
     this.mannequinMesh.quaternion.identity();
     this.simulator.bind(out.strands, out.volume);
@@ -2201,7 +2815,7 @@ class Mesh2HairPluginRuntime
     if (this.physicsConfig.enabled && this.physicsConfig.showColliders) {
       this.rebuildColliderWireframe();
     }
-    if (this.wizardStep === 'simulation' && this.exportPreview.enabled) {
+    if (this.isExportPreviewStep && this.exportPreview.enabled) {
       this.syncExportPreviewGeometryAndTransform();
     }
 
@@ -2305,7 +2919,108 @@ class Mesh2HairPluginRuntime
     ensureParent(this.flowGuidesLines, this.ctx.subjectRoot);
     ensureParent(this.growthZoneLines, this.ctx.subjectRoot);
     ensureParent(this.rootEditGroup, this.ctx.subjectRoot);
+    ensureParent(this.rootEditAnchor, this.ctx.subjectRoot);
+    ensureParent(this.brushCursorPrimary, this.ctx.subjectRoot);
+    ensureParent(this.brushCursorMirror, this.ctx.subjectRoot);
     ensureParent(this.colliderLines, this.ctx.subjectRoot);
+    ensureParent(this.referenceOverlayGroup, this.ctx.subjectRoot);
+  }
+
+  /**
+   * Computes tight cranial + fitted-hair world bounds during physical export preview so
+   * off-origin or full-body Target `.GLB` assets (e.g. `MegaCopTarget.glb`) frame centered
+   * and unclipped at the crown without mutating any exported coordinates.
+   */
+  public getCustomFocusBounds(
+    targetBox: THREE.Box3
+  ): { forwardSignZ?: 1 | -1 } | boolean {
+    if (!this.exportPreviewGroup.visible) {
+      return false;
+    }
+
+    this.ctx.subjectRoot.updateMatrixWorld(true);
+    _focusLocalBox.makeEmpty();
+
+    const targetHead = this.pipeline.getTargetHead();
+    const hairGeo = this.exportPreviewHairMesh.geometry;
+    const hairPos = hairGeo.getAttribute('position');
+    const hasHair = Boolean(hairPos && hairPos.count > 0);
+    if (hasHair) {
+      if (!hairGeo.boundingBox) {
+        hairGeo.computeBoundingBox();
+      }
+      if (hairGeo.boundingBox && !hairGeo.boundingBox.isEmpty()) {
+        _focusLocalBox.union(hairGeo.boundingBox);
+      }
+    }
+
+    if (targetHead) {
+      const minHeadY =
+        targetHead.cranCenter[1] -
+        Math.max(1e-4, targetHead.cranRadii[1]) * 1.65;
+      _focusScratchBox.makeEmpty();
+      const tris = targetHead.triangles;
+      for (let i = 0; i < tris.length; i++) {
+        const tri = tris[i];
+        if (
+          tri.py >= minHeadY ||
+          tri.ay >= minHeadY ||
+          tri.by >= minHeadY ||
+          tri.cy >= minHeadY
+        ) {
+          _focusScratchBox.expandByPoint(
+            _focusPt.set(tri.ax, tri.ay, tri.az)
+          );
+          _focusScratchBox.expandByPoint(
+            _focusPt.set(tri.bx, tri.by, tri.bz)
+          );
+          _focusScratchBox.expandByPoint(
+            _focusPt.set(tri.cx, tri.cy, tri.cz)
+          );
+        }
+      }
+      if (_focusScratchBox.isEmpty()) {
+        _focusScratchBox.min.set(
+          targetHead.boundsMin[0],
+          targetHead.boundsMin[1],
+          targetHead.boundsMin[2]
+        );
+        _focusScratchBox.max.set(
+          targetHead.boundsMax[0],
+          targetHead.boundsMax[1],
+          targetHead.boundsMax[2]
+        );
+      }
+      _focusLocalBox.union(_focusScratchBox);
+      if (_focusLocalBox.isEmpty()) {
+        return false;
+      }
+      targetBox
+        .copy(_focusLocalBox)
+        .applyMatrix4(this.ctx.subjectRoot.matrixWorld);
+      return { forwardSignZ: targetHead.forwardSignZ };
+    }
+
+    if (this.mannequinMesh.geometry) {
+      const manGeo = this.mannequinMesh.geometry;
+      const manPos = manGeo.getAttribute('position');
+      if (manPos && manPos.count > 0) {
+        if (!manGeo.boundingBox) {
+          manGeo.computeBoundingBox();
+        }
+        if (manGeo.boundingBox && !manGeo.boundingBox.isEmpty()) {
+          _focusLocalBox.union(manGeo.boundingBox);
+        }
+      }
+    }
+
+    if (_focusLocalBox.isEmpty()) {
+      return false;
+    }
+    targetBox
+      .copy(_focusLocalBox)
+      .applyMatrix4(this.ctx.subjectRoot.matrixWorld);
+    return { forwardSignZ: 1 };
   }
 
   private syncViewportCameraAndFraming(
@@ -2322,18 +3037,30 @@ class Mesh2HairPluginRuntime
     const fog = this.ctx.scene.fog as THREE.FogExp2 | null;
 
     if (wantNativeTargetFraming && targetHead) {
+      const hairPos =
+        this.exportPreviewHairMesh.geometry.getAttribute('position');
+      const hasHairGeo = Boolean(hairPos && hairPos.count > 0);
       const needsReframe =
         !this.isNativeTargetFramingActive ||
-        this.framedTargetHeadVersion !== this.targetHeadVersion;
+        this.framedTargetHeadVersion !== this.targetHeadVersion ||
+        (hasHairGeo && !this.framedTargetHasHair);
       this.setNormalizedSceneNodesAttached(false);
       this.isNativeTargetFramingActive = true;
       this.isClosePhysicalInspectionActive = true;
+      this.framedExportPreviewActive = true;
       this.framedTargetHeadVersion = this.targetHeadVersion;
+      this.framedTargetHasHair = hasHairGeo;
 
       const spanX = targetHead.boundsMax[0] - targetHead.boundsMin[0];
       const spanY = targetHead.boundsMax[1] - targetHead.boundsMin[1];
       const spanZ = targetHead.boundsMax[2] - targetHead.boundsMin[2];
-      const headSpan = Math.max(0.05, spanX, spanY, spanZ);
+      const fullMeshSpan = Math.max(0.05, spanX, spanY, spanZ);
+      const cranialSpan = Math.max(
+        0.04,
+        targetHead.cranRadii[0] * 2.4,
+        targetHead.cranRadii[1] * 2.6,
+        targetHead.cranRadii[2] * 2.4
+      );
       const maxCoord = Math.max(
         1,
         Math.abs(targetHead.boundsMin[0]),
@@ -2345,8 +3072,8 @@ class Mesh2HairPluginRuntime
       );
       const unitScale = targetHead.unitToCm === 1 ? 100 : 1;
 
-      perspCam.near = Math.max(0.002, Math.min(0.05, headSpan * 0.008));
-      perspCam.far = Math.max(100, maxCoord * 12 + headSpan * 40);
+      perspCam.near = Math.max(0.002, Math.min(0.05, cranialSpan * 0.008));
+      perspCam.far = Math.max(100, maxCoord * 12 + fullMeshSpan * 40);
       perspCam.updateProjectionMatrix();
 
       orthoCam.near = -perspCam.far;
@@ -2358,12 +3085,12 @@ class Mesh2HairPluginRuntime
       }
       if (engineWithControls.orbitControls) {
         engineWithControls.orbitControls.minDistance = Math.max(
-          0.04,
-          headSpan * 0.14
+          0.03,
+          cranialSpan * 0.14
         );
         engineWithControls.orbitControls.maxDistance = Math.max(
           14,
-          maxCoord * 6 + headSpan * 16
+          maxCoord * 6 + fullMeshSpan * 16
         );
       }
 
@@ -2378,9 +3105,12 @@ class Mesh2HairPluginRuntime
       this.setNormalizedSceneNodesAttached(true);
       this.isNativeTargetFramingActive = false;
       this.framedTargetHeadVersion = -1;
+      this.framedTargetHasHair = false;
     }
 
     if (showingExportPreview) {
+      const enteredExportPreview = !this.framedExportPreviewActive;
+      this.framedExportPreviewActive = true;
       this.isClosePhysicalInspectionActive = true;
       perspCam.near = 0.004;
       perspCam.far = 100;
@@ -2395,7 +3125,14 @@ class Mesh2HairPluginRuntime
         engineWithControls.orbitControls.minDistance = 0.08;
         engineWithControls.orbitControls.maxDistance = 14;
       }
-    } else if (wasNativeTarget || this.isClosePhysicalInspectionActive) {
+      if (wasNativeTarget || enteredExportPreview) {
+        this.ctx.frameSubject();
+      }
+      return;
+    }
+
+    this.framedExportPreviewActive = false;
+    if (wasNativeTarget || this.isClosePhysicalInspectionActive) {
       this.isClosePhysicalInspectionActive = false;
       perspCam.near = 0.05;
       perspCam.far = 100;
@@ -2443,6 +3180,7 @@ class Mesh2HairPluginRuntime
 
       this.hairMesh.visible = false;
       this.exportPreviewGroup.visible = false;
+      this.referenceOverlayGroup.visible = false;
       this.semanticZonesMesh.visible = false;
       this.macroLocksGroup.visible = false;
       this.flowGuidesLines.visible = false;
@@ -2463,6 +3201,7 @@ class Mesh2HairPluginRuntime
     } else if (this.wizardStep === 'semantics') {
       this.hairMesh.visible = false;
       this.exportPreviewGroup.visible = false;
+      this.referenceOverlayGroup.visible = false;
       this.mannequinMesh.visible = false;
       this.colliderLines.visible = false;
 
@@ -2497,54 +3236,94 @@ class Mesh2HairPluginRuntime
         this.mannequinMesh.geometry = this.fullMannequinGeo;
       }
 
+      const showingRefOverlay = this.isReferenceOverlayVisible();
+      const forceExportStepCleanView =
+        !showingRefOverlay &&
+        this.wizardStep === 'export' &&
+        this.exportPreview.enabled;
       const showingSemanticOverlay =
+        !showingRefOverlay &&
+        !forceExportStepCleanView &&
         showSemanticZones &&
         displayMode !== 'original' &&
         !this.physicsConfig.enabled;
       const showingMacroDecomposition =
-        !showingSemanticOverlay && showMacroLocks && displayMode !== 'original';
-      const canShowHair =
+        !showingRefOverlay &&
+        !forceExportStepCleanView &&
         !showingSemanticOverlay &&
-        !showingMacroDecomposition &&
-        (isConvertedOrSplit || displayMode === 'hairOnly');
+        showMacroLocks &&
+        displayMode !== 'original';
+      const canShowHair =
+        showingRefOverlay ||
+        forceExportStepCleanView ||
+        (!showingSemanticOverlay &&
+          !showingMacroDecomposition &&
+          (isConvertedOrSplit || displayMode === 'hairOnly'));
       showingExportPreview =
-        this.wizardStep === 'simulation' &&
+        !showingRefOverlay &&
+        this.isExportPreviewStep &&
         this.exportPreview.enabled &&
         canShowHair &&
         Boolean(this.pipeline.getStrandCloud());
       const hasTargetHead =
         showingExportPreview && this.pipeline.getTargetHead() !== null;
+      const comparingSource =
+        showingExportPreview &&
+        Boolean(this.exportPreview.compareSource) &&
+        this.sourceCompareContainer.children.length > 0;
 
-      if (showingExportPreview) {
+      if (showingRefOverlay) {
+        this.simulator.restoreRestGpu(this.hairMaterial, this.mannequinMesh);
+        this.syncReferenceOverlayVisualTransform();
+      } else if (showingExportPreview) {
         this.simulator.restoreRestGpu(this.hairMaterial, this.mannequinMesh);
         this.syncExportPreviewGeometryAndTransform();
       }
 
+      this.referenceOverlayGroup.visible = showingRefOverlay;
       this.semanticZonesMesh.visible = showingSemanticOverlay;
       this.macroLocksGroup.visible = showingMacroDecomposition;
       this.exportPreviewGroup.visible = showingExportPreview;
       this.hairMesh.visible = canShowHair && !showingExportPreview;
       this.mannequinMesh.visible =
-        !hasTargetHead &&
-        !showingSemanticOverlay &&
-        isConvertedOrSplit &&
-        !hideAllBaseMesh;
+        showingRefOverlay ||
+        (!comparingSource &&
+          !hasTargetHead &&
+          !showingSemanticOverlay &&
+          (forceExportStepCleanView
+            ? !hideAllBaseMesh
+            : isConvertedOrSplit && !hideAllBaseMesh));
       this.originalContainer.visible =
+        !showingRefOverlay &&
+        !comparingSource &&
         !hasTargetHead &&
+        !forceExportStepCleanView &&
         (displayMode === 'original' || displayMode === 'split');
       this.colliderLines.visible =
         this.physicsConfig.enabled &&
+        !showingRefOverlay &&
         !showingExportPreview &&
         this.physicsConfig.showColliders &&
         displayMode !== 'original';
       this.flowGuidesLines.visible =
-        !hasTargetHead && showFlowGuides && displayMode !== 'original';
-      this.growthZoneLines.visible =
+        !showingRefOverlay &&
+        !comparingSource &&
         !hasTargetHead &&
+        !forceExportStepCleanView &&
+        showFlowGuides &&
+        displayMode !== 'original';
+      this.growthZoneLines.visible =
+        !showingRefOverlay &&
+        !comparingSource &&
+        !hasTargetHead &&
+        !forceExportStepCleanView &&
         (showGrowthZone || this.rootEditMode) &&
         (this.rootEditMode || displayMode !== 'original');
       this.rootEditGroup.visible =
+        !showingRefOverlay &&
+        !comparingSource &&
         !hasTargetHead &&
+        !forceExportStepCleanView &&
         (this.rootEditMode || (showGrowthZone && displayMode !== 'original'));
     }
 
@@ -2563,6 +3342,8 @@ class Mesh2HairPluginRuntime
     const isSplit =
       this.isHairStep &&
       displayMode === 'split' &&
+      !this.isReferenceOverlayVisible() &&
+      !(this.wizardStep === 'export' && this.exportPreview.enabled) &&
       !(showingExportPreview && this.pipeline.getTargetHead() !== null);
     this.ctx.setSplitPlane(isSplit, splitPosition);
   }
@@ -2747,7 +3528,9 @@ class Mesh2HairPluginRuntime
       exportFilter,
       exportTransform ?? this.exportPreview.transform,
       this.currentConfig.geometry.facialStrandWidth,
-      this.currentConfig.geometry.tipTaperPower ?? 0.68
+      this.currentConfig.geometry.tipTaperPower ?? 0.68,
+      undefined,
+      this.currentConfig.geometry.physicalFiberDiameterMm
     );
   }
 
@@ -2782,6 +3565,37 @@ class Mesh2HairPluginRuntime
     );
   }
 
+  public exportBlenderMetaHumanZip(options?: {
+    locale?: 'en' | 'ru';
+    coordinateSpace?: GroomCoordinateSpace;
+    exportFilter?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    unfittedLabel?: boolean;
+  }): BlenderMetaHumanZipResult {
+    if (!this.pipeline.getStrandCloud() && this.pipeline.hasSource()) {
+      this.pipeline.run(this.currentConfig);
+    }
+    const built = this.pipeline.exportBlenderMetaHumanZipBytes({
+      locale: options?.locale ?? 'en',
+      coordinateSpace: options?.coordinateSpace ?? 'ue5MetaHumanCentimeters',
+      baseStrandWidth: this.currentConfig.geometry.strandWidth,
+      facialStrandWidth: this.currentConfig.geometry.facialStrandWidth,
+      physicalFiberDiameterMm:
+        this.currentConfig.geometry.physicalFiberDiameterMm,
+      tipTaperPower: this.currentConfig.geometry.tipTaperPower ?? 0.68,
+      allowedGroups: options?.exportFilter,
+      exportTransform: options?.exportTransform ?? this.exportPreview.transform,
+      unfittedLabel: options?.unfittedLabel,
+    });
+    return {
+      blob: new Blob([built.zipBytes as BlobPart], { type: 'application/zip' }),
+      zipFilename: built.filenames.zipFilename,
+      jsonFilename: built.filenames.jsonFilename,
+      pyFilename: built.filenames.pyFilename,
+      abcFilename: built.filenames.abcFilename,
+    };
+  }
+
   public exportGroomAlembic(
     coordinateSpace: GroomCoordinateSpace = 'ue5MetaHumanCentimeters',
     exportFilter?: GroomExportFilter | readonly number[] | null,
@@ -2796,7 +3610,9 @@ class Mesh2HairPluginRuntime
       this.currentConfig.geometry.tipTaperPower ?? 0.68,
       exportFilter,
       exportTransform ?? this.exportPreview.transform,
-      this.currentConfig.geometry.facialStrandWidth
+      this.currentConfig.geometry.facialStrandWidth,
+      undefined,
+      this.currentConfig.geometry.physicalFiberDiameterMm
     );
   }
 
@@ -2832,6 +3648,29 @@ class Mesh2HairPluginRuntime
     }
   }
 
+  private clearSourceCompareContainer(): void {
+    while (this.sourceCompareContainer.children.length > 0) {
+      const child = this.sourceCompareContainer.children[0];
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else if (obj.material) {
+            obj.material.dispose();
+          }
+        }
+      });
+      this.sourceCompareContainer.remove(child);
+    }
+  }
+
+  private clearReferenceOverlayContainer(): void {
+    while (this.referenceOverlayMeshWrapper.children.length > 0) {
+      const child = this.referenceOverlayMeshWrapper.children[0];
+      this.referenceOverlayMeshWrapper.remove(child);
+    }
+  }
+
   public dispose(): void {
     this.pipeline.dispose();
     this.simulator.dispose();
@@ -2851,6 +3690,14 @@ class Mesh2HairPluginRuntime
     this.exportPreviewAxesLines.geometry.dispose();
     this.exportPreviewAxesMaterial.dispose();
     this.clearTargetHeadContainer();
+    this.clearReferenceOverlayContainer();
+    this.referenceOverlayMaterial.dispose();
+    this.referenceEarMarkerGeo.dispose();
+    this.referenceCrownMarkerGeo.dispose();
+    this.referenceEarMarkerMat.dispose();
+    this.referenceCrownMarkerMat.dispose();
+    this.referenceAxisLines.geometry.dispose();
+    this.referenceAxisLinesMat.dispose();
     const fallbackTex = this.hairMaterial.userData._fallbackGuideTex as
       | THREE.DataTexture
       | undefined;
@@ -2884,6 +3731,7 @@ class Mesh2HairPluginRuntime
     this.rootNodeHaloDefaultMat.dispose();
     this.rootNodePickMat.dispose();
     this.clearOriginalContainer();
+    this.clearSourceCompareContainer();
   }
 }
 

@@ -94,6 +94,14 @@ export type GroomCoordinateSpace =
   | 'threeYUpNormalized';
 
 /**
+ * Engine import axis convention used when mapping fitted Target `.GLB` native glTF Y-up `(x, y, z)`
+ * coordinates into Unreal Engine 5 Z-up centimeters (`cm`):
+ * - `'ue5InterchangeXZY'` (default): UE 5.8 Interchange GLB importer `(x, y, z) -> (x, z, y) * toCm`.
+ * - `'ue5XForwardZNegXY'`: X-Forward / MetaHuman skeletal rig `(x, y, z) -> (z, -x, y) * toCm`.
+ */
+export type TargetImportFrame = 'ue5InterchangeXZY' | 'ue5XForwardZNegXY';
+
+/**
  * Stage 1 & 2 Surface Sample extracted per source mesh triangle.
  */
 export interface SurfaceSample {
@@ -139,6 +147,8 @@ export interface SurfaceSample {
   greenScore: number;
   /** Continuous green/olive/chartreuse color-bleed metric on hair pigment (0..1) */
   greenSpill?: number;
+  /** Non-melanin cool accessory chroma dominance (0..1, e.g. cyan/teal/azure/violet cuffs & ties) evaluated before despill */
+  accessoryScore?: number;
   /** Triangle surface area */
   area: number;
   /** Concavity / crevice occlusion factor (0..1) */
@@ -288,6 +298,27 @@ export interface MacroLockDecomposition {
 }
 
 /**
+ * Rigid hair-tie / cuff / band accessory ring separated before green-spill compensation.
+ * Acts as a volumetric choke-point anchor guiding locks cleanly through overlaps without disintegrating.
+ */
+export interface RigidCuffAnchor {
+  id: number;
+  center: [number, number, number];
+  /** Unit principal axis of the cuff band (aligned along downward hair flow) */
+  axis: [number, number, number];
+  minY: number;
+  maxY: number;
+  /** Effective interior waist radius of the hair channel passing through the cuff */
+  innerRadius: number;
+  /** Outer sculptural radius of the cuff ring */
+  outerRadius: number;
+  /** Average raw linear RGB pigment of the accessory cuff */
+  color: [number, number, number];
+  triangleCount: number;
+  surfaceArea: number;
+}
+
+/**
  * Triangle counts per semantic zone for UI feedback in Wizard Step 2.
  */
 export interface SemanticZoneTriangleCounts {
@@ -297,6 +328,7 @@ export interface SemanticZoneTriangleCounts {
   stubble: number;
   eyebrows: number;
   excludedSkin: number;
+  accessory?: number;
 }
 
 /**
@@ -307,10 +339,36 @@ export interface SegmentedHairVolume {
   semantics: FacialSemanticAnalysis;
   macroLocks: MacroLockDecomposition;
   zoneTriangleCounts: SemanticZoneTriangleCounts;
-  /** Resolved semantic zone ID per source triangle: -1 = skin/excluded, 0..4 = groom_group_id */
+  /** Resolved semantic zone ID per source triangle: -2 = rigid accessory cuff/tie, -1 = skin/excluded, 0..4 = groom_group_id */
   triangleZoneIds: Int8Array;
   /** 1 for dermal skin triangles promoted into temporal/supra-auricular/inter-tuft underlayer hair (preserved on faceOnly mannequin) */
   dermalUnderlayerMask?: Uint8Array;
+  /** 1 for non-melanin rigid accessory triangles (cuffs/ties/bands) separated before despill */
+  accessoryTriangleMask?: Uint8Array;
+  /** 1 for active hair triangles separated from cranial dermis by an open exterior air gap or hanging below chin (plait lobes & brush tail) */
+  detachedHairMask?: Uint8Array;
+  /** Extracted rigid cuff / hair-tie anchors ordered from top to bottom */
+  cuffAnchors?: RigidCuffAnchor[];
+  /** Returns true if the 3D chord AB exits occupied hair/head volume into >= minAirGapMeters of empty exterior air */
+  isEmptyExteriorAirBetween?: (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    minAirGap?: number
+  ) => boolean;
+  /** Probes local 3D occupied hair thickness inward from (px, py, pz) along unit (inDx, inDy, inDz) before hitting exterior air or skin */
+  probeLocalHairThickness?: (
+    px: number,
+    py: number,
+    pz: number,
+    inDx: number,
+    inDy: number,
+    inDz: number,
+    maxProbeDist?: number
+  ) => number;
   activeSampleIndices: Uint32Array;
   activeTriangleMask: Uint8Array;
   cumulativeArea: Float64Array;
@@ -470,6 +528,10 @@ export interface SegmentationConfig {
   chromaThreshold: number;
   /** 0..1 compensation of green/olive/chartreuse chroma-key spill on remaining hair (default: 0.92) */
   chromaSpillSuppression?: number;
+  /** Whether non-melanin rigid hair accessories (e.g. cyan/blue/violet cuffs & ties) should be separated before despill and used as lock anchors (default: true) */
+  useAccessoryKey?: boolean;
+  /** 0..1 chroma threshold for rigid accessory separation before despill (default: 0.16) */
+  accessoryThreshold?: number;
   /** Manual 3D brush zone overrides per source triangle (`Int8Array` of ManualTriangleZoneCode) */
   manualTriangleOverrides?: Int8Array | null;
   /** Monotonic counter incremented whenever `manualTriangleOverrides` is mutated by a 3D brush stroke */
@@ -559,6 +621,8 @@ export interface GeometryBuildConfig {
   strandWidth: number;
   /** Independent base bristle width for facial hair (`groupId = 1, 2, 3, 4`), decoupled from scalp hair presets */
   facialStrandWidth?: number;
+  /** Explicit physical root fiber diameter in millimeters (`mm`) shared by Physical Preview, Direct `.ABC`, and Blender Bundle (default `0.10 mm` = `100 µm`, decoupled from stylized ribbon width) */
+  physicalFiberDiameterMm?: number;
   /** Root-to-tip width taper power */
   tipTaperPower?: number;
 }
@@ -708,6 +772,140 @@ export interface GroomExportBoundsCm {
   guideCount: number;
 }
 
+export interface ReferenceOverlayAdjustment {
+  /** Uniform scale multiplier on top of auto ear-centres + crown alignment (default 1.0) */
+  scale: number;
+  /** Lateral offset in physical millimeters (+X character left / viewer right, default 0) */
+  offsetXMm: number;
+  /** Vertical offset in physical millimeters (+Y upward toward crown, default 0) */
+  offsetYMm: number;
+  /** Anterior-posterior offset in physical millimeters (+Z forward toward nose, -Z backward toward occiput, default 0) */
+  offsetZMm: number;
+  /** Pitch around inter-aural axis in degrees (+ tilts nose up / crown back, default 0) */
+  pitchDeg: number;
+  /** Yaw around cranial up axis in degrees (default 0) */
+  yawDeg: number;
+  /** Roll around anterior-posterior axis in degrees (default 0) */
+  rollDeg: number;
+}
+
+export interface HeadAnatomicalLandmarks {
+  /** Character's anatomical Left ear pinna centre (+X when forwardSignZ = +1) */
+  leftEarCenter: [number, number, number];
+  /** Character's anatomical Right ear pinna centre (-X when forwardSignZ = +1) */
+  rightEarCenter: [number, number, number];
+  /** Midpoint between left and right ear centres */
+  earMidpoint: [number, number, number];
+  /** Dermal cranial crown apex */
+  crownApex: [number, number, number];
+  /** Inter-aural span ||leftEarCenter - rightEarCenter|| in mesh units */
+  earSpan: number;
+  /** Vertical height from earMidpoint to crownApex along cranial up axis in mesh units */
+  earToCrownHeight: number;
+  /** Anterior facial forward direction sign along Z (+1 or -1) */
+  forwardSignZ: 1 | -1;
+  /** Scale factor from mesh native units to centimeters (100 for m, 1 for cm) */
+  unitToCm: number;
+}
+
+export interface ReferenceToSourceAlignment {
+  /** Final uniform scale mapping Reference LOD0 native units -> Source normalized Three.js units */
+  refToSrcScale: number;
+  /** Auto-computed uniform scale from ear centres & crown before user adjustment.scale */
+  autoRefToSrcScale: number;
+  /** 3x3 row-major orthonormal rotation matrix mapping Reference LOD0 vectors -> Source normalized vectors */
+  refToSrcRotation: [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  /** Translation in Source normalized space: X_src = refToSrcScale * (R * X_ref) + T */
+  refToSrcTranslation: [number, number, number];
+  /** Source normalized units per 1.0 physical millimeter of the reference head */
+  sourceUnitsPerMm: number;
+  referenceLandmarks: HeadAnatomicalLandmarks;
+  sourceLandmarks: HeadAnatomicalLandmarks;
+  adjustment: ReferenceOverlayAdjustment;
+}
+
+/**
+ * Baked per-root MetaHuman `LOD0` triangle + barycentric coordinate anchor set.
+ * Each strand root `s` (`0..strandCount - 1`) is stored as:
+ * - `triIndex = triIndices[s]` (`0..referenceTriangleCount - 1`)
+ * - `wB = baryUV[s * 2]`, `wC = baryUV[s * 2 + 1]`, `wA = 1 - wB - wC`
+ * allowing exact topology transfer to any compatible MetaHuman `.GLB` and destination UV interpolation.
+ */
+export interface ReferenceRootAnchorSet {
+  referenceName: string;
+  referenceMeshName: string;
+  referenceTriangleCount: number;
+  referenceVertexCount: number;
+  /** FNV-1a hex signature over the canonical `LOD0` index buffer (`triCount * 3` indices) */
+  referenceTopologyHash: string;
+  /** FNV-1a hex signature over welded triangle-edge adjacency (matches compatible `LOD0` topology even across UV seam splits) */
+  referenceEdgeAdjacencyHash: string;
+  referenceUnitToCm: number;
+  referenceLandmarks: HeadAnatomicalLandmarks;
+  alignment: ReferenceToSourceAlignment;
+  strandCount: number;
+  pointsPerStrand: number;
+  /** `LOD0` triangle index per strand (`Uint32Array` of length `strandCount`) */
+  triIndices: Uint32Array;
+  /** Barycentric weights `[wB, wC]` per strand (`Float32Array` of length `strandCount * 2`; `wA = 1 - wB - wC`) */
+  baryUV: Float32Array;
+  /** Evaluated 3D anchor position `Q_ref` on Reference `LOD0` in Reference native units (`strandCount * 3`) */
+  refAnchorPositions: Float32Array;
+  /** Smooth outward surface normal `N_ref` at `Q_ref` in Reference native space (`strandCount * 3`) */
+  refAnchorNormals: Float32Array;
+  anchoredScalpCount: number;
+  createdAt: string;
+}
+
+export interface SerializedReferenceRootAnchorSet {
+  format: 'mesh2hair.lod0_anchors.v1';
+  referenceName: string;
+  referenceMeshName: string;
+  referenceTriangleCount: number;
+  referenceVertexCount: number;
+  referenceTopologyHash: string;
+  referenceEdgeAdjacencyHash: string;
+  referenceUnitToCm: number;
+  referenceLandmarks: HeadAnatomicalLandmarks;
+  alignment: ReferenceToSourceAlignment;
+  strandCount: number;
+  pointsPerStrand: number;
+  anchoredScalpCount: number;
+  createdAt: string;
+  /** Base64-encoded packed binary buffer (28 bytes/strand: Uint32 triIndex, Float32 wB, Float32 wC, Float32x3 Q_ref, Int16x3 N_ref) */
+  packedBinaryBase64: string;
+}
+
+export type TopologyCompatibilityReason =
+  | 'ok'
+  | 'noAnchorSet'
+  | 'triangleCountMismatch'
+  | 'topologyConnectivityMismatch'
+  | 'anchorIndexOutOfBounds';
+
+export interface TopologyCompatibilityResult {
+  compatible: boolean;
+  matchedBy: 'indexBuffer' | 'edgeAdjacency' | 'none';
+  reason: TopologyCompatibilityReason;
+  expectedTriangles: number;
+  actualTriangles: number;
+  expectedTopologyHash: string;
+  actualTopologyHash: string;
+  expectedAdjacencyHash: string;
+  actualAdjacencyHash: string;
+  message: string;
+}
+
 export interface Mesh2HairBuildOutput {
   surface: AnalyzedSurface;
   volume: SegmentedHairVolume;
@@ -716,3 +914,4 @@ export interface Mesh2HairBuildOutput {
   mannequinGeometry: THREE.BufferGeometry;
   timings: PipelineStageTimings;
 }
+
