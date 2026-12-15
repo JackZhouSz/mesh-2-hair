@@ -105,6 +105,35 @@ function getFacialBristleProfile(colsPerRing: number): [number, number, number][
  * - Respects `cloud.strandActive`: deleted strands collapse to zero-area points during live sculpting (preserving instant Undo/Redo)
  *   or are omitted completely when `options.skipInactive = true` (e.g. for clean GLB export).
  */
+function createEmptyHairBufferGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute(
+    'position',
+    new THREE.BufferAttribute(new Float32Array(0), 3)
+  );
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(0), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(0), 2));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
+  geo.setAttribute(
+    'aProxyNormal',
+    new THREE.BufferAttribute(new Float32Array(0), 3)
+  );
+  geo.setAttribute(
+    'aHairTangent',
+    new THREE.BufferAttribute(new Float32Array(0), 3)
+  );
+  geo.setAttribute(
+    'aHairMeta',
+    new THREE.BufferAttribute(new Float32Array(0), 3)
+  );
+  geo.setAttribute(
+    'aGuideBind',
+    new THREE.BufferAttribute(new Float32Array(0), 4)
+  );
+  geo.setIndex(new THREE.BufferAttribute(new Uint16Array(0), 1));
+  return geo;
+}
+
 export function buildHairBufferGeometry(
   cloud: TracedStrandCloud,
   config: GeometryBuildConfig,
@@ -115,7 +144,7 @@ export function buildHairBufferGeometry(
 ): THREE.BufferGeometry {
   const { strandCount, pointsPerStrand } = cloud;
   if (strandCount === 0 || pointsPerStrand < 2) {
-    return new THREE.BufferGeometry();
+    return createEmptyHairBufferGeometry();
   }
 
   const skipInactive = Boolean(options?.skipInactive && cloud.strandActive);
@@ -134,7 +163,7 @@ export function buildHairBufferGeometry(
     }
     effectiveStrandCount = buildStrandIndices.length;
     if (effectiveStrandCount === 0) {
-      return new THREE.BufferGeometry();
+      return createEmptyHairBufferGeometry();
     }
   }
 

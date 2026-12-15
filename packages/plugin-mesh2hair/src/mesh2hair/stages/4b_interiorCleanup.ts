@@ -1,9 +1,16 @@
+import {
+  computeCurvePointTangent,
+  stepNormalBishopFrame,
+} from '../strandFrameMath';
 import type {
   AnalyzedSurface,
   SegmentedHairVolume,
   SurfaceSample,
   TracedStrandCloud,
 } from '../types';
+
+const _cleanupTanScratch = new Float64Array(3);
+const _cleanupFrameScratch = new Float64Array(6);
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -165,7 +172,6 @@ function recomputeStrandBishopFrame(
   sIdx: number
 ): void {
   const P = cloud.pointsPerStrand;
-  const segments = P - 1;
   const base = sIdx * P * 3;
   const pos = cloud.positions;
   const tan = cloud.tangents;
@@ -180,6 +186,12 @@ function recomputeStrandBishopFrame(
     prevNx = cloud.proxyNormals[base];
     prevNy = cloud.proxyNormals[base + 1];
     prevNz = cloud.proxyNormals[base + 2];
+    const pLen = Math.hypot(prevNx, prevNy, prevNz);
+    if (pLen > 1e-5) {
+      prevNx /= pLen;
+      prevNy /= pLen;
+      prevNz /= pLen;
+    }
   } else {
     prevNx /= initLen;
     prevNy /= initLen;
@@ -189,54 +201,51 @@ function recomputeStrandBishopFrame(
   const initNy = prevNy;
   const initNz = prevNz;
 
+  let prevTx = 0;
+  let prevTy = -1;
+  let prevTz = 0;
+
   for (let p = 0; p < P; p++) {
     const idx = base + p * 3;
-    let tx: number;
-    let ty: number;
-    let tz: number;
-    if (p === 0) {
-      tx = pos[base + 3] - pos[base];
-      ty = pos[base + 4] - pos[base + 1];
-      tz = pos[base + 5] - pos[base + 2];
-    } else if (p === segments) {
-      tx = pos[idx] - pos[idx - 3];
-      ty = pos[idx + 1] - pos[idx - 2];
-      tz = pos[idx + 2] - pos[idx - 1];
-    } else {
-      tx = pos[idx + 3] - pos[idx - 3];
-      ty = pos[idx + 4] - pos[idx - 2];
-      tz = pos[idx + 5] - pos[idx - 1];
-    }
-    const tl = Math.hypot(tx, ty, tz) || 1;
-    tx /= tl;
-    ty /= tl;
-    tz /= tl;
+    computeCurvePointTangent(
+      pos,
+      base,
+      P,
+      p,
+      _cleanupTanScratch,
+      prevTx,
+      prevTy,
+      prevTz
+    );
+    const tx = _cleanupTanScratch[0];
+    const ty = _cleanupTanScratch[1];
+    const tz = _cleanupTanScratch[2];
+    prevTx = tx;
+    prevTy = ty;
+    prevTz = tz;
 
-    const nDotT = prevNx * tx + prevNy * ty + prevNz * tz;
-    let fnx = prevNx - nDotT * tx;
-    let fny = prevNy - nDotT * ty;
-    let fnz = prevNz - nDotT * tz;
-    const fnl = Math.hypot(fnx, fny, fnz);
-    if (fnl > 1e-5) {
-      fnx /= fnl;
-      fny /= fnl;
-      fnz /= fnl;
-    } else {
-      fnx = initNx;
-      fny = initNy;
-      fnz = initNz;
-    }
+    stepNormalBishopFrame(
+      tx,
+      ty,
+      tz,
+      prevNx,
+      prevNy,
+      prevNz,
+      initNx,
+      initNy,
+      initNz,
+      _cleanupFrameScratch
+    );
+    const sx = _cleanupFrameScratch[0];
+    const sy = _cleanupFrameScratch[1];
+    const sz = _cleanupFrameScratch[2];
+    const fnx = _cleanupFrameScratch[3];
+    const fny = _cleanupFrameScratch[4];
+    const fnz = _cleanupFrameScratch[5];
+
     prevNx = fnx;
     prevNy = fny;
     prevNz = fnz;
-
-    let sx = ty * fnz - tz * fny;
-    let sy = tz * fnx - tx * fnz;
-    let sz = tx * fny - ty * fnx;
-    const sl = Math.hypot(sx, sy, sz) || 1;
-    sx /= sl;
-    sy /= sl;
-    sz /= sl;
 
     tan[idx] = tx;
     tan[idx + 1] = ty;

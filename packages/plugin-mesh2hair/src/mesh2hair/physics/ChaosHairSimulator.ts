@@ -4,12 +4,19 @@ import {
   updateHairPhysicsUniforms,
   type StylizedHairMaterial,
 } from '../stages/6_hairShaderMaterial';
+import {
+  computeCurvePointTangent,
+  stepSideBishopFrame,
+} from '../strandFrameMath';
 import type {
   ChaosPhysicsConfig,
   GeometryBuildConfig,
   SegmentedHairVolume,
   TracedStrandCloud,
 } from '../types';
+
+const _physTanScratch = new Float64Array(3);
+const _physFrameScratch = new Float64Array(6);
 
 interface EllipsoidCollider {
   name: string;
@@ -888,16 +895,24 @@ export class ChaosHairSimulator {
    * Applies an instant rotational head jolt (for testing hair inertia, whip & bounce).
    */
   public triggerImpulse(yawImpulse = 2.6, pitchImpulse = -1.1): void {
-    this.impulseYawVel += yawImpulse;
-    this.impulsePitchVel += pitchImpulse;
+    if (Number.isFinite(yawImpulse)) {
+      this.impulseYawVel += yawImpulse;
+    }
+    if (Number.isFinite(pitchImpulse)) {
+      this.impulsePitchVel += pitchImpulse;
+    }
   }
 
   /**
    * Sets target head yaw/pitch angles (in radians) for interactive pointer dragging in `manualDrag` mode.
    */
   public setManualHeadAngles(yawRad: number, pitchRad: number): void {
-    this.manualTargetYaw = THREE.MathUtils.clamp(yawRad, -1.05, 1.05);
-    this.manualTargetPitch = THREE.MathUtils.clamp(pitchRad, -0.65, 0.65);
+    if (Number.isFinite(yawRad)) {
+      this.manualTargetYaw = THREE.MathUtils.clamp(yawRad, -1.05, 1.05);
+    }
+    if (Number.isFinite(pitchRad)) {
+      this.manualTargetPitch = THREE.MathUtils.clamp(pitchRad, -0.65, 0.65);
+    }
   }
 
   public addManualHeadDelta(dYawRad: number, dPitchRad: number): void {
@@ -1074,6 +1089,7 @@ export class ChaosHairSimulator {
     hairMaterial: StylizedHairMaterial
   ): void {
     if (!this.cloud || this.cloud.strandCount === 0) return;
+    if (!Number.isFinite(dt) || dt <= 0) return;
 
     const FIXED_DT = 1 / 60;
     const frameDt = Math.min(0.05, Math.max(0.0005, dt));
@@ -1165,6 +1181,7 @@ export class ChaosHairSimulator {
     geoConfig: GeometryBuildConfig
   ): void {
     if (!this.cloud || this.cloud.strandCount === 0) return;
+    if (!Number.isFinite(dt) || dt <= 0) return;
 
     const FIXED_DT = 1 / 60;
     const frameDt = Math.min(0.05, Math.max(0.0005, dt));
@@ -1855,7 +1872,7 @@ export class ChaosHairSimulator {
     for (let s = 0; s < S; s++) {
       const gid = cloud.strandGroupIds[s] ?? 0;
       const g0 = this.strandGuide0[s];
-      const g1 = this.strandGuide1[s];
+      const g1 = this.strandGuide1[s] >= 0 ? this.strandGuide1[s] : g0;
       const w0 = this.strandWeight0[s];
       const w1 = 1 - w0;
 
@@ -1902,22 +1919,31 @@ export class ChaosHairSimulator {
         this.deformedPositions[idx + 2] = wzPos;
       }
 
+      const restTx0 = cloud.tangents[sBase];
+      const restTy0 = cloud.tangents[sBase + 1];
+      const restTz0 = cloud.tangents[sBase + 2];
+      let prevTx = m00 * restTx0 + m01 * restTy0 + m02 * restTz0;
+      let prevTy = m10 * restTx0 + m11 * restTy0 + m12 * restTz0;
+      let prevTz = m20 * restTx0 + m21 * restTy0 + m22 * restTz0;
+
       for (let p = 0; p < P; p++) {
         const idx = sBase + p * 3;
-        const iPrev = p === 0 ? idx : idx - 3;
-        const iNext = p === P - 1 ? idx : idx + 3;
-
-        let tx = this.deformedPositions[iNext] - this.deformedPositions[iPrev];
-        let ty =
-          this.deformedPositions[iNext + 1] -
-          this.deformedPositions[iPrev + 1];
-        let tz =
-          this.deformedPositions[iNext + 2] -
-          this.deformedPositions[iPrev + 2];
-        const tl = Math.hypot(tx, ty, tz) || 1;
-        tx /= tl;
-        ty /= tl;
-        tz /= tl;
+        computeCurvePointTangent(
+          this.deformedPositions,
+          sBase,
+          P,
+          p,
+          _physTanScratch,
+          prevTx,
+          prevTy,
+          prevTz
+        );
+        const tx = _physTanScratch[0];
+        const ty = _physTanScratch[1];
+        const tz = _physTanScratch[2];
+        prevTx = tx;
+        prevTy = ty;
+        prevTz = tz;
 
         this.deformedTangents[idx] = tx;
         this.deformedTangents[idx + 1] = ty;
@@ -1927,37 +1953,27 @@ export class ChaosHairSimulator {
         const rSy = this.strandRestLocalSide[idx + 1];
         const rSz = this.strandRestLocalSide[idx + 2];
 
-        let sx = m00 * rSx + m01 * rSy + m02 * rSz;
-        let sy = m10 * rSx + m11 * rSy + m12 * rSz;
-        let sz = m20 * rSx + m21 * rSy + m22 * rSz;
+        const rotSx = m00 * rSx + m01 * rSy + m02 * rSz;
+        const rotSy = m10 * rSx + m11 * rSy + m12 * rSz;
+        const rotSz = m20 * rSx + m21 * rSy + m22 * rSz;
 
-        const dotST = sx * tx + sy * ty + sz * tz;
-        sx -= tx * dotST;
-        sy -= ty * dotST;
-        sz -= tz * dotST;
-        let sl = Math.hypot(sx, sy, sz);
-        if (sl < 1e-5) {
-          sx = ty;
-          sy = -tx;
-          sz = 0;
-          sl = Math.hypot(sx, sy, sz) || 1;
-        }
-        sx /= sl;
-        sy /= sl;
-        sz /= sl;
+        stepSideBishopFrame(
+          tx,
+          ty,
+          tz,
+          rotSx,
+          rotSy,
+          rotSz,
+          _physFrameScratch
+        );
 
-        this.deformedSides[idx] = sx;
-        this.deformedSides[idx + 1] = sy;
-        this.deformedSides[idx + 2] = sz;
+        this.deformedSides[idx] = _physFrameScratch[0];
+        this.deformedSides[idx + 1] = _physFrameScratch[1];
+        this.deformedSides[idx + 2] = _physFrameScratch[2];
 
-        // Keep the same side × tangent frame as the traced strand.
-        const fnx = sy * tz - sz * ty;
-        const fny = sz * tx - sx * tz;
-        const fnz = sx * ty - sy * tx;
-        const fnl = Math.hypot(fnx, fny, fnz) || 1;
-        this.deformedNormals[idx] = fnx / fnl;
-        this.deformedNormals[idx + 1] = fny / fnl;
-        this.deformedNormals[idx + 2] = fnz / fnl;
+        this.deformedNormals[idx] = _physFrameScratch[3];
+        this.deformedNormals[idx + 1] = _physFrameScratch[4];
+        this.deformedNormals[idx + 2] = _physFrameScratch[5];
       }
     }
   }

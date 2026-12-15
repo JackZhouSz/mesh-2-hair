@@ -50,20 +50,22 @@ export function extractTexturePixelBuffer(
     rawImg.data &&
     typeof rawImg.width === 'number' &&
     typeof rawImg.height === 'number' &&
+    Number.isFinite(rawImg.width) &&
+    Number.isFinite(rawImg.height) &&
     rawImg.width > 0 &&
-    rawImg.height > 0
+    rawImg.height > 0 &&
+    rawImg.data.length > 0
   ) {
-    const srcW = rawImg.width;
-    const srcH = rawImg.height;
+    const srcW = Math.max(1, Math.floor(rawImg.width));
+    const srcH = Math.max(1, Math.floor(rawImg.height));
     const scale = Math.min(1, maxResolution / Math.max(srcW, srcH));
     const width = Math.max(16, Math.round(srcW * scale));
     const height = Math.max(16, Math.round(srcH * scale));
     const pixels = new Uint8ClampedArray(width * height * 4);
     const luma = new Float32Array(width * height);
-    const channels = Math.max(
-      3,
-      Math.round(rawImg.data.length / (srcW * srcH))
-    );
+    const rawChannels = Math.floor(rawImg.data.length / (srcW * srcH));
+    const channels =
+      rawChannels >= 4 ? 4 : rawChannels === 3 ? 3 : rawChannels >= 1 ? rawChannels : 4;
 
     for (let y = 0; y < height; y++) {
       const sy = Math.min(srcH - 1, Math.floor((y / height) * srcH));
@@ -71,15 +73,22 @@ export function extractTexturePixelBuffer(
         const sx = Math.min(srcW - 1, Math.floor((x / width) * srcW));
         const sp = (sy * srcW + sx) * channels;
         const dp = (y * width + x) * 4;
-        const r = rawImg.data[sp] ?? 0;
-        const g = rawImg.data[sp + 1] ?? 0;
-        const b = rawImg.data[sp + 2] ?? 0;
-        const a = channels >= 4 ? (rawImg.data[sp + 3] ?? 255) : 255;
+        const raw0 = rawImg.data[sp] ?? 0;
+        const r0 = Number.isFinite(raw0) ? raw0 : 0;
+        const raw1 = channels >= 3 ? (rawImg.data[sp + 1] ?? 0) : r0;
+        const raw2 = channels >= 3 ? (rawImg.data[sp + 2] ?? 0) : r0;
+        const raw3 = channels >= 4 ? (rawImg.data[sp + 3] ?? 255) : 255;
+        const r = r0;
+        const g = Number.isFinite(raw1) ? raw1 : 0;
+        const b = Number.isFinite(raw2) ? raw2 : 0;
+        const a = Number.isFinite(raw3) ? raw3 : 255;
         pixels[dp] = r;
         pixels[dp + 1] = g;
         pixels[dp + 2] = b;
         pixels[dp + 3] = a;
-        luma[y * width + x] = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        luma[y * width + x] =
+          (0.299 * pixels[dp] + 0.587 * pixels[dp + 1] + 0.114 * pixels[dp + 2]) /
+          255;
       }
     }
 
@@ -223,10 +232,10 @@ export function samplePigmentAndChroma(
   }
 ): void {
   const scores = { greenScore: 0, spillScore: 0 };
-  if (!sampler) {
-    out.r = fallbackColor.r;
-    out.g = fallbackColor.g;
-    out.b = fallbackColor.b;
+  if (!sampler || sampler.width < 1 || sampler.height < 1) {
+    out.r = Number.isFinite(fallbackColor.r) ? fallbackColor.r : 0.43;
+    out.g = Number.isFinite(fallbackColor.g) ? fallbackColor.g : 0.31;
+    out.b = Number.isFinite(fallbackColor.b) ? fallbackColor.b : 0.23;
     const rs = Math.pow(Math.max(0, out.r), 1 / 2.2);
     const gs = Math.pow(Math.max(0, out.g), 1 / 2.2);
     const bs = Math.pow(Math.max(0, out.b), 1 / 2.2);
@@ -239,8 +248,10 @@ export function samplePigmentAndChroma(
     return;
   }
 
-  const uu = ((u % 1) + 1) % 1;
-  const vvRaw = ((v % 1) + 1) % 1;
+  const safeU = Number.isFinite(u) ? u : 0.5;
+  const safeV = Number.isFinite(v) ? v : 0.5;
+  const uu = ((safeU % 1) + 1) % 1;
+  const vvRaw = ((safeV % 1) + 1) % 1;
   const vv = sampler.flipY ? 1 - vvRaw : vvRaw;
 
   const fx = uu * (sampler.width - 1);
@@ -366,15 +377,41 @@ export function extractIntermediateSurface(
 ): IntermediateSurfaceMesh {
   rawRoot.updateMatrixWorld(true);
 
-  const rawBox = new THREE.Box3().setFromObject(rawRoot);
-  if (rawBox.isEmpty()) {
+  const rawBox = new THREE.Box3();
+  const boxVertTmp = new THREE.Vector3();
+  rawRoot.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+    const posAttr = obj.geometry.getAttribute('position');
+    if (!posAttr) return;
+    for (let i = 0; i < posAttr.count; i++) {
+      boxVertTmp.fromBufferAttribute(posAttr, i).applyMatrix4(obj.matrixWorld);
+      if (
+        Number.isFinite(boxVertTmp.x) &&
+        Number.isFinite(boxVertTmp.y) &&
+        Number.isFinite(boxVertTmp.z)
+      ) {
+        rawBox.expandByPoint(boxVertTmp);
+      }
+    }
+  });
+  if (
+    rawBox.isEmpty() ||
+    !Number.isFinite(rawBox.min.x) ||
+    !Number.isFinite(rawBox.min.y) ||
+    !Number.isFinite(rawBox.min.z) ||
+    !Number.isFinite(rawBox.max.x) ||
+    !Number.isFinite(rawBox.max.y) ||
+    !Number.isFinite(rawBox.max.z)
+  ) {
     rawBox.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5));
   }
   const rawSize = rawBox.getSize(new THREE.Vector3());
   const rawCenter = rawBox.getCenter(new THREE.Vector3());
+  const safeTargetHeight =
+    Number.isFinite(targetHeight) && targetHeight > 1e-4 ? targetHeight : 1.8;
   const maxDim = Math.max(0.001, rawSize.x, rawSize.y, rawSize.z);
 
-  const normScale = targetHeight / maxDim;
+  const normScale = safeTargetHeight / maxDim;
   const offsetX = -rawCenter.x;
   const offsetY = -rawBox.min.y;
   const offsetZ = -rawCenter.z;
@@ -475,31 +512,50 @@ export function extractIntermediateSurface(
 
     const baseRaw = vertPos.length / 3;
     const rawToWelded = new Uint32Array(posAttr.count);
+    const validVertex = new Uint8Array(posAttr.count);
     const sampler = samplers[entry.samplerIdx];
     const fbColor = fallbackColors[entry.samplerIdx];
 
     for (let i = 0; i < posAttr.count; i++) {
       vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(entry.worldMat);
+      const isPosFinite =
+        Number.isFinite(vTmp.x) &&
+        Number.isFinite(vTmp.y) &&
+        Number.isFinite(vTmp.z);
+      if (isPosFinite) {
+        validVertex[i] = 1;
+        boundsMin.min(vTmp);
+        boundsMax.max(vTmp);
+      } else {
+        vTmp.set(0, 0, 0);
+      }
+
       if (normAttr) {
-        nTmp
-          .fromBufferAttribute(normAttr, i)
-          .applyMatrix3(entry.normalMat)
-          .normalize();
+        nTmp.fromBufferAttribute(normAttr, i).applyMatrix3(entry.normalMat);
+        if (
+          !Number.isFinite(nTmp.x) ||
+          !Number.isFinite(nTmp.y) ||
+          !Number.isFinite(nTmp.z) ||
+          nTmp.lengthSq() < 1e-12
+        ) {
+          nTmp.set(0, 1, 0);
+        } else {
+          nTmp.normalize();
+        }
       } else {
         nTmp.set(0, 1, 0);
       }
 
-      const u = uvAttr ? uvAttr.getX(i) : 0.5;
-      const v = uvAttr ? uvAttr.getY(i) : 0.5;
+      const rawU = uvAttr ? uvAttr.getX(i) : 0.5;
+      const rawV = uvAttr ? uvAttr.getY(i) : 0.5;
+      const u = Number.isFinite(rawU) ? rawU : 0.5;
+      const v = Number.isFinite(rawV) ? rawV : 0.5;
       samplePigmentAndChroma(sampler, fbColor, u, v, cOut);
 
       vertPos.push(vTmp.x, vTmp.y, vTmp.z);
       vertNorm.push(nTmp.x, nTmp.y, nTmp.z);
       vertUV.push(u, v);
       vertGreen.push(cOut.greenScore);
-
-      boundsMin.min(vTmp);
-      boundsMax.max(vTmp);
 
       const key = `${Math.round(vTmp.x * weldQuant)}_${Math.round(
         vTmp.y * weldQuant
@@ -525,6 +581,22 @@ export function extractIntermediateSurface(
       const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
       const i1 = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
       const i2 = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
+      if (
+        !Number.isInteger(i0) ||
+        !Number.isInteger(i1) ||
+        !Number.isInteger(i2) ||
+        i0 < 0 ||
+        i1 < 0 ||
+        i2 < 0 ||
+        i0 >= posAttr.count ||
+        i1 >= posAttr.count ||
+        i2 >= posAttr.count ||
+        !validVertex[i0] ||
+        !validVertex[i1] ||
+        !validVertex[i2]
+      ) {
+        continue;
+      }
 
       triRaw.push(baseRaw + i0, baseRaw + i1, baseRaw + i2);
       triWelded.push(rawToWelded[i0], rawToWelded[i1], rawToWelded[i2]);
@@ -534,7 +606,7 @@ export function extractIntermediateSurface(
 
   if (boundsMin.x === Infinity) {
     boundsMin.set(-0.5, 0, -0.5);
-    boundsMax.set(0.5, targetHeight, 0.5);
+    boundsMax.set(0.5, safeTargetHeight, 0.5);
   }
   const center = boundsMin.clone().add(boundsMax).multiplyScalar(0.5);
 

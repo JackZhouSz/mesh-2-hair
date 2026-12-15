@@ -1,4 +1,9 @@
+import {
+  type UnifiedGroomCurveSet,
+  buildUnifiedGroomExportPayload,
+} from './groomExportContract';
 import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
+import type { TargetHeadSurface } from './targetFitting';
 import type {
   AnalyzedSurface,
   GroomCoordinateSpace,
@@ -198,19 +203,25 @@ export function countFilteredExportStrands(
 export interface SerializedStrandEntry {
   /** Unreal Engine / MetaHuman groom_group_id: 0=head_hair, 1=mustache, 2=beard, 3=stubble, 4=eyebrows */
   groom_group_id: number;
-  /** Unreal Engine / MetaHuman groom_guide: 1 = simulation guide curve, 0 = render strand */
+  /** Unreal Engine / MetaHuman groom_guide: 1 = separate simulation guide copy, 0 = visible render strand */
   groom_guide: number;
-  /** Physical root fiber width in target coordinate units */
+  /** Physical root fiber width in `coordinateSpace` units */
   groom_width: number;
+  /** Physical root fiber diameter in canonical UE5 centimeters (`cm`) */
+  groom_width_cm?: number;
+  /** Taper exponent along strand (`0..1`) matching Direct `.ABC` */
+  tipTaperPower?: number;
   clumpId: number;
-  /** Approximated spherical head root UV [u, v] (2D FLOAT2) for UE5 Groom root UV schema */
+  /** 2D `FLOAT2` `[u, v]` root UV (interpolated from Target `.GLB` scalp triangles when fitted, else spherical head UV) */
   groom_root_uv: [number, number];
   /** Inferred inner growth origin [rx, ry, rz] */
   rootOrigin: [number, number, number];
   rootColorLinear: [number, number, number];
+  /** Authored per-point linear RGB `[r0, g0, b0, r1, g1, b1, ...]` along the curve */
+  colorsLinear?: number[];
   /** Root sculpted proxy normal [nx, ny, nz] for stylized lighting transfer */
   rootProxyNormal: [number, number, number];
-  /** Flat [x0, y0, z0, x1, y1, z1, ...] control points from inferred inner root to tip */
+  /** Flat `[x0, y0, z0, x1, y1, z1, ...]` control points in `coordinateSpace` */
   points: number[];
 }
 
@@ -230,6 +241,7 @@ export interface SerializedHairCurveDocument {
     offsetCm: [number, number, number];
     pivotZCm: number;
     axes: 'UE5_Z_UP_CM (+X Forward, +Y Right, +Z Up)';
+    targetHeadName?: string;
   };
   semantics?: {
     resolvedArchetype: string;
@@ -238,9 +250,16 @@ export interface SerializedHairCurveDocument {
     macroLockCount: number;
   };
   groomGroups: { id: number; name: string; count: number; guideCount: number }[];
+  /** Active visible render strand count (`groom_guide = 0`) matching `allowedGroups` */
   strandCount: number;
+  /** Visible render strand count (`groom_guide = 0`) */
+  renderStrandCount: number;
+  /** Separate simulation guide copy count (`groom_guide = 1`) */
+  guideStrandCount: number;
+  /** Total serialized curves (`renderStrandCount + guideStrandCount`) */
   exportedStrandCount: number;
   pointsPerStrand: number;
+  tipTaperPower: number;
   normalization?: {
     scale: number;
     offset: [number, number, number];
@@ -254,6 +273,11 @@ function round5(n: number): number {
 
 function round6(n: number): number {
   return Math.round(n * 1000000) / 1000000;
+}
+
+function exactF32Number(n: number): number {
+  const f = Math.fround(n);
+  return Number.isFinite(f) ? Number(f.toPrecision(9)) : 0;
 }
 
 /**
@@ -320,9 +344,6 @@ export interface GroomCoordinateTransformer {
  * applies the shared **UE5 Export Transform** (`scale` around the neck pivot + `offsetXCm / offsetYCm / offsetZCm`
  * in canonical UE5 Z-Up `+X Forward, +Y Right, +Z Up` centimeters), and converts to the requested target
  * coordinate space (`blenderZUpMeters`, `ue5MetaHumanCentimeters`, or `threeYUpNormalized`).
- *
- * When `exportTransform` is at defaults (`scale = 1, offset = 0, 0, 0 cm`), all outputs are 100% bit-identical
- * to baseline calibration.
  */
 export function createCoordinateTransformer(
   coordinateSpace: GroomCoordinateSpace,
@@ -414,14 +435,36 @@ export function createCoordinateTransformer(
     };
   }
 
-  // Real-world standing MetaHuman head base elevation (1.50 m = 150 cm neck pivot)
   const isUeCm = coordinateSpace === 'ue5MetaHumanCentimeters';
   const baseMult = isUeCm ? baseCmPerNormalizedUnit : metersPerNormalizedUnit;
   const mult = baseMult * scale;
   const unitFromCm = isUeCm ? 1 : 0.01;
-  const baseZOffset = DEFAULT_GROOM_NECK_ELEVATION_CM * unitFromCm;
 
-  // Blender/UE intermediate Z-up (+X viewer-right/character-left = -ueY, -Y forward/nose = -ueX, +Z up = +ueZ)
+  if (isUeCm) {
+    // Canonical UE5 Z-Up centimeters (+X Forward, +Y Right, +Z Up)
+    return {
+      transformPoint: (x, y, z) => {
+        const [ux, uy, uz] = transformPointToUE5Cm(x, y, z);
+        return [round5(ux), round5(uy), round5(uz)];
+      },
+      transformPointToUE5Cm,
+      transformPointToThreePreview,
+      transformVector: (vx, vy, vz) => [
+        round5(vz),
+        round5(-vx),
+        round5(vy),
+      ],
+      lengthScale: mult,
+      unitScaleToMeters: 0.01,
+      baseCmPerNormalizedUnit,
+      pivotThree: [pivotX, pivotY, pivotZ],
+      exportTransform,
+      computeSphericalRootUV,
+    };
+  }
+
+  const baseZOffset = DEFAULT_GROOM_NECK_ELEVATION_CM * unitFromCm;
+  // Upright Blender 4.x Z-Up meters (+X viewer-right/char-left = -ueY*0.01, -Y forward/nose = -ueX*0.01, +Z up = +ueZ*0.01)
   const dxOffset = -offsetYCm * unitFromCm;
   const dyOffset = -offsetXCm * unitFromCm;
   const dzOffset = baseZOffset + offsetZCm * unitFromCm;
@@ -440,7 +483,7 @@ export function createCoordinateTransformer(
       round5(vy),
     ],
     lengthScale: mult,
-    unitScaleToMeters: isUeCm ? 0.01 : 1.0,
+    unitScaleToMeters: 1.0,
     baseCmPerNormalizedUnit,
     pivotThree: [pivotX, pivotY, pivotZ],
     exportTransform,
@@ -448,11 +491,14 @@ export function createCoordinateTransformer(
   };
 }
 
+
 /**
- * Serializes a headless TracedStrandCloud into `mesh2hair.curves.v3` JSON
- * with UE5/MetaHuman `groom_group_id`, `groom_guide`, `groom_width`, and 2D `groom_root_uv`,
- * filtered independently by `allowedGroups` and calibrated by the shared `exportTransform`
- * across both render strands (`groom_guide = 0`) and simulation guides (`groom_guide = 1`).
+ * Serializes a headless `TracedStrandCloud` into `mesh2hair.curves.v3` JSON
+ * using the exact same `buildUnifiedGroomExportPayload` contract as Direct `.ABC`:
+ * - Emits **all** visible active render curves (`groom_guide = 0`) PLUS **separate guide copies** (`groom_guide = 1`)
+ *   so UE5 Groom Importer never hides visible strands.
+ * - Preserves full float32 precision coordinates, physical `groom_width_cm`, `FLOAT2` `groom_root_uv`
+ *   (including MetaHuman Target `.GLB` scalp UV fitting when `targetHead` is provided), and authored per-point `colorsLinear`.
  */
 export function serializeStrandCloudToJSON(
   cloud: TracedStrandCloud,
@@ -460,109 +506,127 @@ export function serializeStrandCloudToJSON(
   maxStrands = 100000,
   volume?: SegmentedHairVolume | null,
   coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
-  baseStrandWidth = 0.0022,
+  baseStrandWidth = 0.0165,
   allowedGroups?: GroomExportFilter | readonly number[] | null,
-  exportTransform?: Partial<GroomExportTransform> | null
+  exportTransform?: Partial<GroomExportTransform> | null,
+  options: {
+    targetHead?: TargetHeadSurface | null;
+    facialStrandWidth?: number;
+    tipTaperPower?: number;
+  } = {}
 ): SerializedHairCurveDocument {
-  const total = cloud.strandCount;
-  const ptsCount = cloud.pointsPerStrand;
-  const allowedSet = resolveExportAllowedGroupIds(allowedGroups);
-  const exportedGroupIds = resolveExportGroupIdList(allowedGroups);
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
+  const tipTaperPower = options.tipTaperPower ?? 0.68;
+  const facialStrandWidth = options.facialStrandWidth ?? 0.0042;
 
-  const activeMask = cloud.strandActive;
-  const matchingIndices: number[] = [];
-  for (let s = 0; s < total; s++) {
-    if (activeMask && activeMask[s] === 0) continue;
-    const gid = Math.min(4, Math.max(0, cloud.strandGroupIds?.[s] ?? 0));
-    if (allowedSet && !allowedSet.has(gid)) continue;
-    matchingIndices.push(s);
-  }
+  const unified = buildUnifiedGroomExportPayload(cloud, {
+    volume,
+    targetHead: options.targetHead,
+    allowedGroups,
+    exportTransform: cleanTransform,
+    baseStrandWidth,
+    facialStrandWidth,
+    tipTaperPower,
+  });
 
-  if (matchingIndices.length === 0) {
-    throw new Error(
-      'No active hair strands match the selected export group filter.'
-    );
-  }
-
-  const stride =
-    matchingIndices.length > maxStrands
-      ? Math.ceil(matchingIndices.length / maxStrands)
-      : 1;
   const xf = createCoordinateTransformer(
     coordinateSpace,
     volume,
     cleanTransform
   );
-  const minPhysicalWidth =
-    coordinateSpace === 'ue5MetaHumanCentimeters' ? 0.009 : 0.00009;
-
+  const ptsCount = cloud.pointsPerStrand;
   const strands: SerializedStrandEntry[] = [];
   const groupCounts = [0, 0, 0, 0, 0];
   const guideCounts = [0, 0, 0, 0, 0];
 
-  for (let m = 0; m < matchingIndices.length; m += stride) {
-    const s = matchingIndices[m];
-    const base = s * ptsCount * 3;
-    const points = new Array<number>(ptsCount * 3);
-    for (let p = 0; p < ptsCount; p++) {
-      const idx = base + p * 3;
-      const [tx, ty, tz] = xf.transformPoint(
-        cloud.positions[idx],
-        cloud.positions[idx + 1],
-        cloud.positions[idx + 2]
+  const cmToOutWidth =
+    coordinateSpace === 'ue5MetaHumanCentimeters'
+      ? 1.0
+      : coordinateSpace === 'blenderZUpMeters'
+        ? 0.01
+        : options.targetHead
+          ? 1 / options.targetHead.unitToCm
+          : 1 / Math.max(1e-4, xf.baseCmPerNormalizedUnit);
+
+  const appendCurveSet = (set: UnifiedGroomCurveSet, maxCount: number) => {
+    const stride =
+      set.curveCount > maxCount ? Math.ceil(set.curveCount / maxCount) : 1;
+
+    for (let c = 0; c < set.curveCount; c += stride) {
+      const s = set.sourceStrandIndices[c];
+      const srcBase = s * ptsCount * 3;
+      const vtxBase = c * ptsCount;
+      const groupId = set.groups[c];
+      const isGuide = set.guideFlags[c];
+
+      if (isGuide === 1) {
+        guideCounts[groupId]++;
+      } else {
+        groupCounts[groupId]++;
+      }
+
+      const points = new Array<number>(ptsCount * 3);
+      const colorsLinear = new Array<number>(ptsCount * 3);
+
+      for (let p = 0; p < ptsCount; p++) {
+        const p3 = (vtxBase + p) * 3;
+        if (coordinateSpace === 'ue5MetaHumanCentimeters') {
+          points[p * 3] = exactF32Number(set.ue5PositionsCm[p3]);
+          points[p * 3 + 1] = exactF32Number(set.ue5PositionsCm[p3 + 1]);
+          points[p * 3 + 2] = exactF32Number(set.ue5PositionsCm[p3 + 2]);
+        } else if (coordinateSpace === 'blenderZUpMeters') {
+          points[p * 3] = exactF32Number(set.blenderPositionsM[p3]);
+          points[p * 3 + 1] = exactF32Number(set.blenderPositionsM[p3 + 1]);
+          points[p * 3 + 2] = exactF32Number(set.blenderPositionsM[p3 + 2]);
+        } else {
+          points[p * 3] = exactF32Number(set.previewPositions[p3]);
+          points[p * 3 + 1] = exactF32Number(set.previewPositions[p3 + 1]);
+          points[p * 3 + 2] = exactF32Number(set.previewPositions[p3 + 2]);
+        }
+
+        colorsLinear[p * 3] = round6(set.rgb[p3]);
+        colorsLinear[p * 3 + 1] = round6(set.rgb[p3 + 1]);
+        colorsLinear[p * 3 + 2] = round6(set.rgb[p3 + 2]);
+      }
+
+      const rootU = exactF32Number(set.uv[c * 2]);
+      const rootV = exactF32Number(set.uv[c * 2 + 1]);
+      const [pnx, pny, pnz] = xf.transformVector(
+        cloud.proxyNormals[srcBase],
+        cloud.proxyNormals[srcBase + 1],
+        cloud.proxyNormals[srcBase + 2]
       );
-      points[p * 3] = tx;
-      points[p * 3 + 1] = ty;
-      points[p * 3 + 2] = tz;
+
+      const widthCm = exactF32Number(set.rootWidthCm[c]);
+      const widthOut = exactF32Number(set.rootWidthCm[c] * cmToOutWidth);
+
+      strands.push({
+        groom_group_id: groupId,
+        groom_guide: isGuide,
+        groom_width: widthOut,
+        groom_width_cm: widthCm,
+        tipTaperPower,
+        clumpId: round5(cloud.pointMeta[srcBase + 1]),
+        groom_root_uv: [rootU, rootV],
+        rootOrigin: [points[0], points[1], points[2]],
+        rootColorLinear: [
+          colorsLinear[0],
+          colorsLinear[1],
+          colorsLinear[2],
+        ],
+        colorsLinear,
+        rootProxyNormal: [pnx, pny, pnz],
+        points,
+      });
     }
+  };
 
-    const groupId = Math.min(4, Math.max(0, cloud.strandGroupIds?.[s] ?? 0));
-    const isGuide = cloud.strandGuideFlags?.[s] ? 1 : 0;
-    groupCounts[groupId]++;
-    if (isGuide) guideCounts[groupId]++;
+  // Emit separate guide copies (`groom_guide = 1`) first, followed by 100% of visible render strands (`groom_guide = 0`)
+  appendCurveSet(unified.guides, maxStrands);
+  appendCurveSet(unified.renderStrands, maxStrands);
 
-    const rootUV = xf.computeSphericalRootUV(
-      cloud.positions[base],
-      cloud.positions[base + 1],
-      cloud.positions[base + 2]
-    );
-    const [pnx, pny, pnz] = xf.transformVector(
-      cloud.proxyNormals[base],
-      cloud.proxyNormals[base + 1],
-      cloud.proxyNormals[base + 2]
-    );
-
-    // Physical fiber diameter for Blender Hair Curves / UE5 Groom (scaled uniformly by exportTransform.scale)
-    const groupBaseWidth = groupId === 0 ? baseStrandWidth : 0.0042;
-    const strandWidthMult = cloud.strandWidthScales?.[s] ?? 1.0;
-    const physicalWidth = round6(
-      Math.max(
-        minPhysicalWidth,
-        groupBaseWidth *
-          0.08 *
-          strandWidthMult *
-          getGroomGroupWidthScale(groupId) *
-          xf.lengthScale
-      )
-    );
-
-    strands.push({
-      groom_group_id: groupId,
-      groom_guide: isGuide,
-      groom_width: physicalWidth,
-      clumpId: round5(cloud.pointMeta[base + 1]),
-      groom_root_uv: rootUV,
-      rootOrigin: [points[0], points[1], points[2]],
-      rootColorLinear: [
-        round5(cloud.colors[base]),
-        round5(cloud.colors[base + 1]),
-        round5(cloud.colors[base + 2]),
-      ],
-      rootProxyNormal: [pnx, pny, pnz],
-      points,
-    });
-  }
+  const renderOutCount = groupCounts.reduce((a, b) => a + b, 0);
+  const guideOutCount = guideCounts.reduce((a, b) => a + b, 0);
 
   return {
     format: 'mesh2hair.curves.v3',
@@ -570,9 +634,16 @@ export function serializeStrandCloudToJSON(
     createdAt: new Date().toISOString(),
     sourceName: surface?.name ?? 'unknown',
     coordinateSpace,
-    unitScaleToMeters: xf.unitScaleToMeters,
+    unitScaleToMeters:
+      coordinateSpace === 'ue5MetaHumanCentimeters'
+        ? 0.01
+        : coordinateSpace === 'blenderZUpMeters'
+          ? 1.0
+          : options.targetHead
+            ? options.targetHead.unitToMeters
+            : xf.unitScaleToMeters,
     generationMethod: cloud.resolvedGenerationMethod,
-    exportedGroupIds,
+    exportedGroupIds: unified.exportedGroupIds,
     exportTransform: {
       scale: round5(cleanTransform.scale),
       offsetCm: [
@@ -580,15 +651,18 @@ export function serializeStrandCloudToJSON(
         round5(cleanTransform.offsetYCm),
         round5(cleanTransform.offsetZCm),
       ],
-      pivotZCm: DEFAULT_GROOM_NECK_ELEVATION_CM,
+      pivotZCm: unified.pivotZCm,
       axes: 'UE5_Z_UP_CM (+X Forward, +Y Right, +Z Up)',
+      ...(options.targetHead
+        ? { targetHeadName: options.targetHead.name }
+        : {}),
     },
     semantics: volume
       ? {
-          resolvedArchetype: volume.semantics.resolvedArchetype,
-          resolvedHairstyle: volume.semantics.resolvedHairstyle,
-          resolvedFacialHair: volume.semantics.resolvedFacialHair,
-          macroLockCount: volume.macroLocks.locks.length,
+          resolvedArchetype: volume.semantics.resolvedArchetype ?? 'auto',
+          resolvedHairstyle: volume.semantics.resolvedHairstyle ?? 'shortMedium',
+          resolvedFacialHair: volume.semantics.resolvedFacialHair ?? 'none',
+          macroLockCount: volume.macroLocks?.locks?.length ?? 0,
         }
       : undefined,
     groomGroups: [0, 1, 2, 3, 4].map((id) => ({
@@ -597,9 +671,12 @@ export function serializeStrandCloudToJSON(
       count: groupCounts[id],
       guideCount: guideCounts[id],
     })),
-    strandCount: matchingIndices.length,
+    strandCount: renderOutCount,
+    renderStrandCount: renderOutCount,
+    guideStrandCount: guideOutCount,
     exportedStrandCount: strands.length,
     pointsPerStrand: ptsCount,
+    tipTaperPower,
     normalization: surface
       ? {
           scale: round5(surface.normalizationScale),
@@ -617,7 +694,7 @@ export function serializeStrandCloudToJSON(
 /**
  * Serializes the 3D strand cloud into standard Wavefront `.OBJ` polyline curves (`v` + `l`),
  * separated into named objects (`o groom_head_hair_strands`, `o groom_head_hair_guides`, etc.),
- * respecting both the independent `allowedGroups` export filter and the shared `exportTransform`.
+ * using the unified render + separate-guides export contract.
  */
 export function serializeStrandCloudToBlenderOBJ(
   cloud: TracedStrandCloud,
@@ -625,70 +702,78 @@ export function serializeStrandCloudToBlenderOBJ(
   coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
   sourceName = 'model',
   allowedGroups?: GroomExportFilter | readonly number[] | null,
-  exportTransform?: Partial<GroomExportTransform> | null
+  exportTransform?: Partial<GroomExportTransform> | null,
+  targetHead?: TargetHeadSurface | null
 ): string {
-  const { strandCount, pointsPerStrand } = cloud;
+  const { pointsPerStrand } = cloud;
   const cleanTransform = sanitizeGroomExportTransform(exportTransform);
-  const xf = createCoordinateTransformer(
-    coordinateSpace,
+  const unified = buildUnifiedGroomExportPayload(cloud, {
     volume,
-    cleanTransform
-  );
-  const allowedSet = resolveExportAllowedGroupIds(allowedGroups);
+    targetHead,
+    allowedGroups,
+    exportTransform: cleanTransform,
+  });
 
-  // Partition strand indices by (groupId, isGuide) so Blender receives organized objects
-  const buckets = new Map<string, number[]>();
-  const activeMask = cloud.strandActive;
-  let exportedCount = 0;
-  for (let s = 0; s < strandCount; s++) {
-    if (activeMask && activeMask[s] === 0) continue;
-    const gid = Math.min(4, Math.max(0, cloud.strandGroupIds[s] ?? 0));
-    if (allowedSet && !allowedSet.has(gid)) continue;
-    exportedCount++;
-    const gName = GROOM_GROUP_NAMES[gid] ?? 'head_hair';
-    const role = cloud.strandGuideFlags[s] ? 'guides' : 'strands';
-    const objName = `groom_${gName}_${role}`;
-    let list = buckets.get(objName);
-    if (!list) {
-      list = [];
-      buckets.set(objName, list);
+  const buckets = new Map<
+    string,
+    { set: UnifiedGroomCurveSet; curveIndices: number[] }
+  >();
+
+  const collectSet = (set: UnifiedGroomCurveSet, role: 'strands' | 'guides') => {
+    for (let c = 0; c < set.curveCount; c++) {
+      const gid = set.groups[c];
+      const gName = GROOM_GROUP_NAMES[gid] ?? 'head_hair';
+      const objName = `groom_${gName}_${role}`;
+      let bucket = buckets.get(objName);
+      if (!bucket) {
+        bucket = { set, curveIndices: [] };
+        buckets.set(objName, bucket);
+      }
+      bucket.curveIndices.push(c);
     }
-    list.push(s);
-  }
+  };
 
-  if (exportedCount === 0) {
-    throw new Error(
-      'No active hair strands match the selected export group filter.'
-    );
-  }
+  collectSet(unified.renderStrands, 'strands');
+  collectSet(unified.guides, 'guides');
 
   const lines: string[] = [
     '# Mesh2Hair — Standard Blender / DCC Polyline Hair Curves (.OBJ)',
-    `# Source: ${sourceName} | Exported Strands: ${exportedCount} | Points/Strand: ${pointsPerStrand}`,
+    `# Source: ${sourceName} | Visible Strands: ${unified.renderStrands.curveCount} | Separate Guides: ${unified.guides.curveCount} | Points/Strand: ${pointsPerStrand}`,
     `# Coordinate Space: ${coordinateSpace} (Blender: File -> Import -> Wavefront .obj, Forward: -Y, Up: Z, then Object -> Convert -> Curve)`,
     `# UE5 Export Transform (Z-Up cm): scale=${round5(cleanTransform.scale)}, offsetCm=[${round5(cleanTransform.offsetXCm)}, ${round5(cleanTransform.offsetYCm)}, ${round5(cleanTransform.offsetZCm)}] (+X Fwd, +Y Right, +Z Up)`,
     '',
   ];
 
   let globalVertOffset = 1;
-  for (const [objName, strandIndices] of buckets) {
-    if (strandIndices.length === 0) continue;
+  for (const [objName, { set, curveIndices }] of buckets) {
+    if (curveIndices.length === 0) continue;
     lines.push(`o ${objName}`);
     lines.push(`g ${objName}`);
 
     const polyLines: string[] = [];
-    for (let i = 0; i < strandIndices.length; i++) {
-      const s = strandIndices[i];
-      const base = s * pointsPerStrand * 3;
+    for (let i = 0; i < curveIndices.length; i++) {
+      const c = curveIndices[i];
+      const vtxBase = c * pointsPerStrand;
       const vIndices = new Array<number>(pointsPerStrand);
 
       for (let p = 0; p < pointsPerStrand; p++) {
-        const idx = base + p * 3;
-        const [tx, ty, tz] = xf.transformPoint(
-          cloud.positions[idx],
-          cloud.positions[idx + 1],
-          cloud.positions[idx + 2]
-        );
+        const p3 = (vtxBase + p) * 3;
+        let tx: number;
+        let ty: number;
+        let tz: number;
+        if (coordinateSpace === 'ue5MetaHumanCentimeters') {
+          tx = round5(set.ue5PositionsCm[p3]);
+          ty = round5(set.ue5PositionsCm[p3 + 1]);
+          tz = round5(set.ue5PositionsCm[p3 + 2]);
+        } else if (coordinateSpace === 'blenderZUpMeters') {
+          tx = round5(set.blenderPositionsM[p3]);
+          ty = round5(set.blenderPositionsM[p3 + 1]);
+          tz = round5(set.blenderPositionsM[p3 + 2]);
+        } else {
+          tx = round5(set.previewPositions[p3]);
+          ty = round5(set.previewPositions[p3 + 1]);
+          tz = round5(set.previewPositions[p3 + 2]);
+        }
         lines.push(`v ${tx} ${ty} ${tz}`);
         vIndices[p] = globalVertOffset++;
       }
@@ -706,16 +791,15 @@ export function serializeStrandCloudToBlenderOBJ(
 
 /**
  * Generates a self-documented Blender 3.6 / 4.x+ Python script (`import_<model>_to_metahuman.py`)
- * that loads `<baseName>-groom-curves.json` into native **Blender Hair Curves (`bpy.data.hair_curves`)**,
- * writes UE5 Groom schema attributes (`groom_group_id` INT, `groom_guide` INT, `groom_width` FLOAT in UE5 cm,
- * `groom_color` FLOAT_COLOR, and `groom_root_uv` **FLOAT2**), enforces the selected `allowedGroups`
- * export filter, preserves the baked shared UE5 Export Transform (`scale` + `offsetCm`) identically
- * across render strands and simulation guides, and exports a clean curves-only `.abc` Alembic Groom asset.
- *
- * NOTE ON SURFACE REFERENCE:
- * If a MESH object is active in Blender when running the script, it assigns `curve_data.surface`
- * and `curve_data.surface_uv_map` (active UV layer name) as metadata references ONLY — it does NOT
- * snap/reproject 3D curve root positions onto that mesh or recompute `groom_root_uv` / `surface_uv_coordinate`.
+ * that loads `<baseName>-groom-curves.json` into native **Blender Hair Curves (`bpy.data.hair_curves`)**:
+ * - Keeps the imported Blender Hair Curves object **upright (`+Z` Up, meters, identity transform)** in the Blender scene.
+ * - Preserves 100% of visible render curves (`groom_guide = 0`) PLUS separate simulation guide copies (`groom_guide = 1`).
+ * - Writes UE5 Groom schema attributes (`groom_group_id` INT, `groom_guide` INT, `groom_width` POINT FLOAT in UE5 cm,
+ *   per-point authored `groom_color` POINT FLOAT_COLOR, and `groom_root_uv` CURVE **FLOAT2**).
+ * - Pre-compensates Blender's built-in `copy_yup_from_zup` during `bpy.ops.wm.alembic_export(global_scale=1.0)`
+ *   inside a `try ... finally` block so the exported `.abc` writes canonical UE5 Z-Up centimeter coordinates
+ *   `(+X Forward, +Y Right, +Z Up)` matching Direct `.ABC` across every single point, then immediately restores
+ *   upright Blender Z-up meter positions on the Blender scene object.
  */
 export function buildBlenderMetaHumanPythonScript(
   jsonFilename: string,
@@ -735,53 +819,32 @@ export function buildBlenderMetaHumanPythonScript(
   const headerDoc = isRu
     ? `Инструкция по запуску в Blender 3.6 / 4.x+:
 1. Положите этот скрипт и файл кривых "${jsonFilename}" в одну папку (или в Downloads).
-   В координаты всех прядей и направляющих (\`groom_guide = 0/1\`) в JSON уже запечён общий экспортный трансформ UE5:
-   ${xfSummary}.
+   В JSON записаны ВСЕ видимые кривые (\`groom_guide = 0\`) И отдельные копии направляющих (\`groom_guide = 1\`),
+   с общим контрактом осей, физических диаметров и трансформом UE5: ${xfSummary}.
 2. ВАЖНО О ПРИВЯЗКЕ К МЕШУ:
    - Если перед запуском в сцене активен MESH-объект, скрипт выставляет ТОЛЬКО ссылки метаданных
      \`curve_data.surface\` и имя активного UV-слоя \`curve_data.surface_uv_map\`.
-   - Скрипт НЕ пересчитывает и НЕ притягивает (no snap) 3D-позиции корней к поверхности меша и
-     НЕ перепроецирует \`groom_root_uv\` / \`surface_uv_coordinate\` по UV-развёртке выбранного меша
-     (\`groom_root_uv\` записывается как 2D-атрибут \`FLOAT2\` со сферическими UV головы из JSON).
-   - Для реальной привязки кривых к деформации меша в Blender выровняйте грум и выполните
-     Curves -> Snap / Attach Hair Curves to Surface; в Unreal Engine 5 привязка к скелетному мешу
-     выполняется через создание ассета \`GroomBindingAsset\`.
+   - Скрипт НЕ пересчитывает и НЕ притягивает (no snap) 3D-позиции корней к мешу в Blender и НЕ перезаписывает
+     \`groom_root_uv\` (\`FLOAT2\`): если в Mesh2Hair был загружен MetaHuman Target .GLB, корни и UV уже посажены на его скальп.
 3. Откройте вкладку Scripting в Blender -> Open -> выберите этот .py файл -> Run Script (Alt+P).
-4. Скрипт отфильтрует выбранные группы экспорта (${allowedGroupNames}), создаст \`bpy.data.hair_curves\`,
-   запишет атрибуты схемы UE5 Groom (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` FLOAT в см,
-   \`groom_color\` FLOAT_COLOR, \`groom_root_uv\` FLOAT2), снимет выделение со всех мешей/манекенов сцены
-   и экспортирует только кривые волос в Alembic "${abcFilename}".
-
-Импорт и привязка Alembic Groom в Unreal Engine 5 (MetaHuman):
-- Перетащите "${abcFilename}" в Content Browser UE5 -> Groom Import Options:
-  * Rotation: X = 90, Y = 0, Z = 0 (или X = -90, Z = 180 в зависимости от пресета сцены)
-  * Scale: X = 1, Y = 1, Z = 1 (скрипт экспортирует в сантиметры UE5 с идентичным Direct .ABC масштабом и смещением)
-- Создайте \`GroomBindingAsset\` (Target Skeletal Mesh = голова персонажа) и назначьте его в \`GroomComponent\`.`
+4. Скрипт оставляет объект Blender Hair Curves вертикальным (+Z Up, метры), записывает атрибуты UE5 Groom
+   (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` POINT FLOAT в см, \`groom_color\` POINT FLOAT_COLOR,
+   \`groom_root_uv\` CURVE FLOAT2) и экспортирует "${abcFilename}" с точным совпадением всех координат с Direct .ABC.`
     : `How to run in Blender 3.6 / 4.x+:
-1. Place this script and the curve file "${jsonFilename}" in the same folder (or in Downloads).
-   All render strands (\`groom_guide = 0\`) and simulation guides (\`groom_guide = 1\`) in the JSON
-   already include the shared UE5 Export Transform:
-   ${xfSummary}.
+1. Place this script and "${jsonFilename}" in the same folder (or in Downloads).
+   The JSON contains 100% of visible render curves (\`groom_guide = 0\`) PLUS separate guide copies (\`groom_guide = 1\`)
+   under the unified UE5 Groom coordinate & physical width contract: ${xfSummary}.
 2. IMPORTANT — SURFACE REFERENCE vs. ACTUAL ROOT BINDING:
    - If a MESH object is active before running, the script ONLY sets metadata references
      \`curve_data.surface\` and \`curve_data.surface_uv_map\` (the mesh's active UV layer name).
-   - It does NOT snap or reproject 3D curve root positions onto that mesh, and it does NOT recompute
-     \`groom_root_uv\` or Blender's \`surface_uv_coordinate\` from the target mesh's UV layout
-     (\`groom_root_uv\` is written as a 2D \`FLOAT2\` attribute containing the exported spherical head UVs).
-   - For surface deformation attachment inside Blender, align the curves to your head mesh and run
-     Curves -> Snap / Attach Hair Curves to Surface. In Unreal Engine 5, actual skeletal mesh binding
-     is computed by creating a \`GroomBindingAsset\` targeting your character \`SkeletalMesh\`.
+   - It does NOT snap or reproject 3D curve root positions onto that mesh in Blender or overwrite \`groom_root_uv\` (\`FLOAT2\`).
+     When a MetaHuman Target .GLB was loaded in Mesh2Hair, roots and \`groom_root_uv\` are already fitted to its native scalp.
+   - In Unreal Engine 5, skeletal deformation binding is created via \`GroomBindingAsset\` targeting your character \`SkeletalMesh\`.
 3. Open Blender's Scripting workspace -> Open -> select this .py file -> press Run Script (Alt+P).
-4. The script filters the selected export groups (${allowedGroupNames}), creates \`bpy.data.hair_curves\`,
-   writes UE5 Groom attributes (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` FLOAT in cm,
-   \`groom_color\` FLOAT_COLOR, \`groom_root_uv\` FLOAT2), deselects all scene meshes/mannequins,
-   and exports curves-only Alembic "${abcFilename}".
-
-Unreal Engine 5 (MetaHuman) Alembic Groom import & binding:
-- Drag "${abcFilename}" into UE5 Content Browser -> Groom Import Options:
-  * Rotation: X = 90, Y = 0, Z = 0 (or X = -90, Z = 180 depending on scene preset)
-  * Scale: X = 1, Y = 1, Z = 1 (script exports into UE5 centimeters matching Direct .ABC scale & offset)
-- Create a \`GroomBindingAsset\` (Target Skeletal Mesh = your character head) -> assign to \`GroomComponent\`.`;
+4. The script filters the selected export groups (${allowedGroupNames}), keeps the Blender Hair Curves object upright (+Z Up, meters),
+   writes UE5 Groom attributes (\`groom_group_id\` INT, \`groom_guide\` INT, \`groom_width\` POINT FLOAT in cm,
+   \`groom_color\` POINT FLOAT_COLOR, \`groom_root_uv\` CURVE FLOAT2), deselects scene meshes,
+   and exports curves-only Alembic "${abcFilename}" bit-aligned with Direct .ABC.`;
 
   const notFoundMsg = isRu
     ? `Не найден файл {JSON_FILENAME}. Положите его в одну папку с .blend файлом или в Загрузки (Downloads).`
@@ -790,11 +853,11 @@ Unreal Engine 5 (MetaHuman) Alembic Groom import & binding:
     ? 'Mesh2Hair: нет прядей для выбранного фильтра групп экспорта.'
     : 'Mesh2Hair: no strands matched ALLOWED_GROOM_GROUPS.';
   const importedMsg = isRu
-    ? 'Mesh2Hair: импортировано {len(strands)} кривых (группы {sorted(allowed_groups)}, UE5 трансформ {xf_info}) в Blender Hair Curves.'
-    : 'Mesh2Hair: imported {len(strands)} curves (groups {sorted(allowed_groups)}, UE5 transform {xf_info}) into Blender Hair Curves.';
+    ? 'Mesh2Hair: импортировано {render_count} render + {guide_count} отдельных guides (всего {len(strands)} кривых, группы {sorted(allowed_groups)}, {xf_info}) в вертикальный объект Blender Hair Curves.'
+    : 'Mesh2Hair: imported {render_count} render + {guide_count} separate guides ({len(strands)} total curves, groups {sorted(allowed_groups)}, {xf_info}) as upright Blender Hair Curves.';
   const exportedMsg = isRu
-    ? 'Mesh2Hair: готовый UE5 / MetaHuman Groom Alembic (только кривые) сохранён в: {abc_path}'
-    : 'Mesh2Hair: UE5 / MetaHuman Groom Alembic (curves only) saved to: {abc_path}';
+    ? 'Mesh2Hair: готовый UE5 / MetaHuman Groom Alembic (совпадающий с Direct .ABC) сохранён в: {abc_path}'
+    : 'Mesh2Hair: UE5 / MetaHuman Groom Alembic (matching Direct .ABC) saved to: {abc_path}';
 
   return `"""
 Mesh2Hair -> Blender 3.6 / 4.x+ Native Hair Curves -> Unreal Engine 5 / MetaHuman Groom (.abc)
@@ -815,7 +878,6 @@ ASSIGN_ACTIVE_MESH_SURFACE_REF = True
 
 
 def resolve_input_json_path():
-    # Check next to opened script text block, next to current .blend file, or Downloads
     candidates = []
     for txt in bpy.data.texts:
         if txt.filepath:
@@ -831,51 +893,96 @@ def resolve_input_json_path():
     )
 
 
-def resolve_alembic_scale_to_ue5_cm(doc):
-    coord_space = doc.get("coordinateSpace")
+def decode_point_to_upright_blender_m_and_ue5_cm(px, py, pz, coord_space, unit_to_m):
+    """
+    Returns:
+      - upright_bl_m: (bl_x, bl_y, bl_z) upright in Blender Z-Up meters (+X char-left, -Y forward, +Z up)
+      - ue5_cm: (ue_x, ue_y, ue_z) canonical UE5 Groom Z-Up centimeters (+X forward, +Y right, +Z up)
+    """
     if coord_space == "ue5MetaHumanCentimeters":
-        return 1.0
+        ue_x, ue_y, ue_z = px, py, pz
+        return (-ue_y * 0.01, -ue_x * 0.01, ue_z * 0.01), (ue_x, ue_y, ue_z)
     if coord_space == "blenderZUpMeters":
-        return 100.0
-    unit_to_m = float(doc.get("unitScaleToMeters", 1.0))
-    return unit_to_m * 100.0 if unit_to_m > 0 else 100.0
+        bl_x, bl_y, bl_z = px, py, pz
+        return (bl_x, bl_y, bl_z), (-bl_y * 100.0, -bl_x * 100.0, bl_z * 100.0)
+    # threeYUpNormalized / glTF Y-up (+X char-left, +Y up, +Z forward)
+    scale_m = unit_to_m if unit_to_m > 0.0 else 1.0
+    bl_x = px * scale_m
+    bl_y = -pz * scale_m
+    bl_z = py * scale_m
+    return (bl_x, bl_y, bl_z), (pz * scale_m * 100.0, -px * scale_m * 100.0, py * scale_m * 100.0)
 
 
-def build_hair_curves_object(obj_name, entries, pts_per_strand, width_to_cm=1.0, target_head_obj=None):
+def resolve_root_width_cm(entry, coord_space, unit_to_m):
+    if "groom_width_cm" in entry and entry["groom_width_cm"] is not None:
+        return float(entry["groom_width_cm"])
+    raw_w = float(entry.get("groom_width", 0.0001))
+    if coord_space == "ue5MetaHumanCentimeters":
+        return raw_w
+    if coord_space == "blenderZUpMeters":
+        return raw_w * 100.0
+    return raw_w * (unit_to_m if unit_to_m > 0.0 else 1.0) * 100.0
+
+
+def build_hair_curves_object(obj_name, entries, pts_per_strand, coord_space, unit_to_m, doc_taper_power=0.68, target_head_obj=None):
     curve_data = bpy.data.hair_curves.new(name=obj_name)
     strand_count = len(entries)
     curve_data.add_curves([pts_per_strand] * strand_count)
 
-    flat_co = []
-    flat_radius = []
-    flat_width = []
+    upright_bl_co = []
+    abc_precomp_co = []
+    flat_radius_m = []
+    flat_width_cm = []
+    flat_point_colors = []
     group_ids = []
     guide_flags = []
     root_uvs = []
-    root_colors = []
 
     for s in entries:
         pts = s["points"]
-        flat_co.extend(pts)
-        w = float(s.get("groom_width", 0.00035))
+        taper_power = float(s.get("tipTaperPower", doc_taper_power))
+        root_w_cm = resolve_root_width_cm(s, coord_space, unit_to_m)
+        pt_cols = s.get("colorsLinear")
+        root_col = s.get("rootColorLinear", [0.18, 0.11, 0.07])
+        has_pt_cols = isinstance(pt_cols, list) and len(pt_cols) >= pts_per_strand * 3
+
         for p in range(pts_per_strand):
+            i3 = p * 3
+            (bl_x, bl_y, bl_z), (ue_x, ue_y, ue_z) = decode_point_to_upright_blender_m_and_ue5_cm(
+                float(pts[i3]),
+                float(pts[i3 + 1]),
+                float(pts[i3 + 2]),
+                coord_space,
+                unit_to_m,
+            )
+            upright_bl_co.extend([bl_x, bl_y, bl_z])
+            # Blender's C++ AbcCurveWriter applies copy_yup_from_zup(x, y, z) -> (x, z, -y).
+            # Passing (ue_x, -ue_z, ue_y) makes Blender write (ue_x, ue_y, ue_z) into Alembic P!
+            abc_precomp_co.extend([ue_x, -ue_z, ue_y])
+
             t = p / max(1, pts_per_strand - 1)
-            taper = max(0.10, (1.0 - t) ** 0.68)
-            pw = w * taper
-            # Custom attribute groom_width is NOT scaled by Blender's alembic_export global_scale,
-            # so store it directly in UE5 centimeters while radius stays in Blender scene units.
-            flat_width.append(pw * width_to_cm)
-            flat_radius.append(pw * 0.5)
+            taper = max(0.10, (1.0 - t) ** taper_power)
+            pw_cm = root_w_cm * taper
+            flat_width_cm.append(pw_cm)
+            flat_radius_m.append(pw_cm * 0.005)
+
+            if has_pt_cols:
+                cr = max(0.0, min(1.0, float(pt_cols[i3])))
+                cg = max(0.0, min(1.0, float(pt_cols[i3 + 1])))
+                cb = max(0.0, min(1.0, float(pt_cols[i3 + 2])))
+            else:
+                cr = max(0.0, min(1.0, float(root_col[0])))
+                cg = max(0.0, min(1.0, float(root_col[1])))
+                cb = max(0.0, min(1.0, float(root_col[2])))
+            flat_point_colors.extend([cr, cg, cb, 1.0])
 
         group_ids.append(int(s.get("groom_group_id", 0)))
         guide_flags.append(int(s.get("groom_guide", 0)))
         uv = s.get("groom_root_uv", [0.5, 0.5])
         root_uvs.extend([float(uv[0]), float(uv[1])])
-        col = s.get("rootColorLinear", [0.18, 0.11, 0.07])
-        root_colors.extend([float(col[0]), float(col[1]), float(col[2]), 1.0])
 
-    curve_data.points.foreach_set("position", flat_co)
-    curve_data.points.foreach_set("radius", flat_radius)
+    curve_data.points.foreach_set("position", upright_bl_co)
+    curve_data.points.foreach_set("radius", flat_radius_m)
 
     # Unreal Engine 5 / MetaHuman Groom Schema Attributes
     attr_group = curve_data.attributes.new(name="groom_group_id", type="INT", domain="CURVE")
@@ -889,23 +996,23 @@ def build_hair_curves_object(obj_name, entries, pts_per_strand, width_to_cm=1.0,
     attr_uv.data.foreach_set("vector", root_uvs)
 
     attr_width = curve_data.attributes.new(name="groom_width", type="FLOAT", domain="POINT")
-    attr_width.data.foreach_set("value", flat_width)
+    attr_width.data.foreach_set("value", flat_width_cm)
 
-    attr_col = curve_data.attributes.new(name="groom_color", type="FLOAT_COLOR", domain="CURVE")
-    attr_col.data.foreach_set("color", root_colors)
+    attr_col = curve_data.attributes.new(name="groom_color", type="FLOAT_COLOR", domain="POINT")
+    attr_col.data.foreach_set("color", flat_point_colors)
 
     obj = bpy.data.objects.new(obj_name, curve_data)
     bpy.context.collection.objects.link(obj)
 
     if target_head_obj is not None and target_head_obj.type == "MESH":
         # Metadata reference ONLY: sets curve_data.surface and active UV map name.
-        # Does NOT snap/reproject 3D root positions or recompute groom_root_uv / surface_uv_coordinate.
+        # Does NOT snap/reproject 3D root positions or overwrite groom_root_uv.
         curve_data.surface = target_head_obj
         if target_head_obj.data.uv_layers:
             active_uv = target_head_obj.data.uv_layers.active or target_head_obj.data.uv_layers[0]
             curve_data.surface_uv_map = active_uv.name
 
-    return obj
+    return obj, upright_bl_co, abc_precomp_co
 
 
 def main():
@@ -924,7 +1031,12 @@ def main():
         print(${JSON.stringify(emptyMsg)})
         return
 
-    alembic_scale = resolve_alembic_scale_to_ue5_cm(doc)
+    coord_space = doc.get("coordinateSpace", "blenderZUpMeters")
+    unit_to_m = float(doc.get("unitScaleToMeters", 1.0))
+    doc_taper_power = float(doc.get("tipTaperPower", 0.68))
+    guide_count = sum(1 for s in strands if int(s.get("groom_guide", 0)) == 1)
+    render_count = len(strands) - guide_count
+
     xf_doc = doc.get("exportTransform") or {}
     xf_info = f"scale={xf_doc.get('scale', 1.0)}x, offsetCm={xf_doc.get('offsetCm', [0, 0, 0])}"
 
@@ -944,17 +1056,18 @@ def main():
         else None
     )
 
-    created_objs = []
+    created_records = []
     if CREATE_UNIFIED_GROOM_FOR_UE5:
-        # Single unified Hair Curves asset containing only the filtered groom_group_id groups & groom_guide (0/1)
-        obj = build_hair_curves_object(
+        rec = build_hair_curves_object(
             "MetaHuman_Groom_Unified",
             strands,
             pts_per_strand,
-            width_to_cm=alembic_scale,
+            coord_space=coord_space,
+            unit_to_m=unit_to_m,
+            doc_taper_power=doc_taper_power,
             target_head_obj=target_head,
         )
-        created_objs.append(obj)
+        created_records.append(rec)
     else:
         by_group = {}
         for s in strands:
@@ -962,34 +1075,46 @@ def main():
             by_group.setdefault(gid, []).append(s)
         names = {0: "head_hair", 1: "mustache", 2: "beard", 3: "stubble", 4: "eyebrows"}
         for gid, group_strands in sorted(by_group.items()):
-            obj = build_hair_curves_object(
+            rec = build_hair_curves_object(
                 f"Groom_{names.get(gid, gid)}",
                 group_strands,
                 pts_per_strand,
-                width_to_cm=alembic_scale,
+                coord_space=coord_space,
+                unit_to_m=unit_to_m,
+                doc_taper_power=doc_taper_power,
                 target_head_obj=target_head,
             )
-            created_objs.append(obj)
+            created_records.append(rec)
 
-    # Explicitly deselect every existing scene object (e.g. head/mannequin meshes) so only Hair Curves export
     for existing_obj in bpy.context.view_layer.objects:
         existing_obj.select_set(False)
-    for o in created_objs:
-        o.select_set(True)
-    bpy.context.view_layer.objects.active = created_objs[0]
+    for obj, _, _ in created_records:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = created_records[0][0]
 
     print(f${JSON.stringify(importedMsg)})
 
     if EXPORT_ALEMBIC_AUTOMATICALLY:
         abc_path = os.path.join(os.path.dirname(json_path), ABC_FILENAME)
-        bpy.ops.wm.alembic_export(
-            filepath=abc_path,
-            selected=True,
-            curves_as_mesh=False,
-            export_hair=True,
-            export_custom_properties=True,
-            global_scale=alembic_scale,
-        )
+        try:
+            for obj, _, abc_co in created_records:
+                obj.data.points.foreach_set("position", abc_co)
+                obj.data.update_tag()
+            bpy.context.view_layer.update()
+            bpy.ops.wm.alembic_export(
+                filepath=abc_path,
+                selected=True,
+                curves_as_mesh=False,
+                export_hair=True,
+                export_custom_properties=True,
+                global_scale=1.0,
+            )
+        finally:
+            # Always restore upright Z-Up meter coordinates on the Blender Hair Curves scene object
+            for obj, upright_co, _ in created_records:
+                obj.data.points.foreach_set("position", upright_co)
+                obj.data.update_tag()
+            bpy.context.view_layer.update()
         print(f${JSON.stringify(exportedMsg)})
 
 

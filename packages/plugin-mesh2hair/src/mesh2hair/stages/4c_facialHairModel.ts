@@ -1,9 +1,16 @@
+import {
+  computeCurvePointTangent,
+  stepNormalBishopFrame,
+} from '../strandFrameMath';
 import type {
   AnalyzedSurface,
   NearestSurfaceQuery,
   SegmentedHairVolume,
   StrandTraceConfig,
 } from '../types';
+
+const _facialTanScratch = new Float64Array(3);
+const _facialFrameScratch = new Float64Array(6);
 
 export interface FacialCloudBuffers {
   positions: Float32Array;
@@ -113,6 +120,13 @@ function writeFacialStrandAttributes(
   prevNy /= rnl;
   prevNz /= rnl;
 
+  const initNx = prevNx;
+  const initNy = prevNy;
+  const initNz = prevNz;
+  let prevTx = 0;
+  let prevTy = -1;
+  let prevTz = 0;
+
   // Natural follicular root-to-tip melanin depth & individual follicle luma variance (±9%)
   const follTone = 0.91 + strandRandId * 0.18;
 
@@ -126,53 +140,44 @@ function writeFacialStrandAttributes(
     out.positions[idx + 1] = py;
     out.positions[idx + 2] = pz;
 
-    let tx: number;
-    let ty: number;
-    let tz: number;
-    if (p === 0) {
-      tx = ptsScratch[3] - px;
-      ty = ptsScratch[4] - py;
-      tz = ptsScratch[5] - pz;
-    } else if (p === segments) {
-      tx = px - ptsScratch[(p - 1) * 3];
-      ty = py - ptsScratch[(p - 1) * 3 + 1];
-      tz = pz - ptsScratch[(p - 1) * 3 + 2];
-    } else {
-      tx = ptsScratch[(p + 1) * 3] - ptsScratch[(p - 1) * 3];
-      ty = ptsScratch[(p + 1) * 3 + 1] - ptsScratch[(p - 1) * 3 + 1];
-      tz = ptsScratch[(p + 1) * 3 + 2] - ptsScratch[(p - 1) * 3 + 2];
-    }
-    const tl = Math.hypot(tx, ty, tz) || 1;
-    tx /= tl;
-    ty /= tl;
-    tz /= tl;
+    computeCurvePointTangent(
+      ptsScratch,
+      0,
+      pointsPerStrand,
+      p,
+      _facialTanScratch,
+      prevTx,
+      prevTy,
+      prevTz
+    );
+    const tx = _facialTanScratch[0];
+    const ty = _facialTanScratch[1];
+    const tz = _facialTanScratch[2];
+    prevTx = tx;
+    prevTy = ty;
+    prevTz = tz;
 
-    const nDotT = prevNx * tx + prevNy * ty + prevNz * tz;
-    let fnx = prevNx - nDotT * tx;
-    let fny = prevNy - nDotT * ty;
-    let fnz = prevNz - nDotT * tz;
-    const fnl = Math.hypot(fnx, fny, fnz);
-    if (fnl > 1e-5) {
-      fnx /= fnl;
-      fny /= fnl;
-      fnz /= fnl;
-    } else {
-      // Fallback orthogonal normal
-      fnx = 0;
-      fny = 0;
-      fnz = 1;
-    }
+    stepNormalBishopFrame(
+      tx,
+      ty,
+      tz,
+      prevNx,
+      prevNy,
+      prevNz,
+      initNx,
+      initNy,
+      initNz,
+      _facialFrameScratch
+    );
+    const sx = _facialFrameScratch[0];
+    const sy = _facialFrameScratch[1];
+    const sz = _facialFrameScratch[2];
+    const fnx = _facialFrameScratch[3];
+    const fny = _facialFrameScratch[4];
+    const fnz = _facialFrameScratch[5];
     prevNx = fnx;
     prevNy = fny;
     prevNz = fnz;
-
-    let sx = ty * fnz - tz * fny;
-    let sy = tz * fnx - tx * fnz;
-    let sz = tx * fny - ty * fnx;
-    const sl = Math.hypot(sx, sy, sz) || 1;
-    sx /= sl;
-    sy /= sl;
-    sz /= sl;
 
     out.tangents[idx] = tx;
     out.tangents[idx + 1] = ty;

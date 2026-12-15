@@ -1,10 +1,17 @@
 import * as THREE from 'three';
+import {
+  computeCurvePointTangent,
+  stepSideBishopFrame,
+} from '../strandFrameMath';
 import type {
   GroomSculptConfig,
   SegmentedHairVolume,
   StrandSculptSnapshot,
   TracedStrandCloud,
 } from '../types';
+
+const _sculptTanScratch = new Float64Array(3);
+const _sculptFrameScratch = new Float64Array(6);
 
 export interface SculptViewportContext {
   /** projectionMatrix * viewMatrix * modelRoot.matrixWorld */
@@ -38,7 +45,6 @@ export interface SculptOperationResult {
   dirtyMask: Uint8Array;
 }
 
-const _tmpV = new THREE.Vector3();
 const _localCamPos = new THREE.Vector3();
 const _localCamFwd = new THREE.Vector3();
 const _localCamRight = new THREE.Vector3();
@@ -140,6 +146,7 @@ export function recomputeSingleStrandFrames(
   s: number
 ): void {
   const P = cloud.pointsPerStrand;
+  if (P <= 0) return;
   const base = s * P * 3;
   const pos = cloud.positions;
   const tan = cloud.tangents;
@@ -156,59 +163,50 @@ export function recomputeSingleStrandFrames(
     prevSz = 0;
   }
 
+  let prevTx = tan[base];
+  let prevTy = tan[base + 1];
+  let prevTz = tan[base + 2];
+  if (Math.hypot(prevTx, prevTy, prevTz) < 1e-4) {
+    prevTx = 0;
+    prevTy = -1;
+    prevTz = 0;
+  }
+
   for (let p = 0; p < P; p++) {
     const idx = base + p * 3;
-    const iPrev = p === 0 ? idx : idx - 3;
-    const iNext = p === P - 1 ? idx : idx + 3;
-
-    let tx = pos[iNext] - pos[iPrev];
-    let ty = pos[iNext + 1] - pos[iPrev + 1];
-    let tz = pos[iNext + 2] - pos[iPrev + 2];
-    const tl = Math.hypot(tx, ty, tz);
-    if (tl > 1e-6) {
-      tx /= tl;
-      ty /= tl;
-      tz /= tl;
-    } else if (p > 0) {
-      tx = tan[idx - 3];
-      ty = tan[idx - 2];
-      tz = tan[idx - 1];
-    } else {
-      tx = 0;
-      ty = -1;
-      tz = 0;
-    }
+    computeCurvePointTangent(
+      pos,
+      base,
+      P,
+      p,
+      _sculptTanScratch,
+      prevTx,
+      prevTy,
+      prevTz
+    );
+    const tx = _sculptTanScratch[0];
+    const ty = _sculptTanScratch[1];
+    const tz = _sculptTanScratch[2];
+    prevTx = tx;
+    prevTy = ty;
+    prevTz = tz;
 
     tan[idx] = tx;
     tan[idx + 1] = ty;
     tan[idx + 2] = tz;
 
-    // Parallel-transport side vector orthonormal to tangent
-    const dotST = prevSx * tx + prevSy * ty + prevSz * tz;
-    let sx = prevSx - tx * dotST;
-    let sy = prevSy - ty * dotST;
-    let sz = prevSz - tz * dotST;
-    let sl = Math.hypot(sx, sy, sz);
-    if (sl < 1e-4) {
-      // Fallback orthogonal axis
-      if (Math.abs(ty) < 0.9) {
-        sx = -tz;
-        sy = 0;
-        sz = tx;
-      } else {
-        sx = 1;
-        sy = 0;
-        sz = 0;
-      }
-      const d2 = sx * tx + sy * ty + sz * tz;
-      sx -= tx * d2;
-      sy -= ty * d2;
-      sz -= tz * d2;
-      sl = Math.hypot(sx, sy, sz) || 1;
-    }
-    sx /= sl;
-    sy /= sl;
-    sz /= sl;
+    stepSideBishopFrame(
+      tx,
+      ty,
+      tz,
+      prevSx,
+      prevSy,
+      prevSz,
+      _sculptFrameScratch
+    );
+    const sx = _sculptFrameScratch[0];
+    const sy = _sculptFrameScratch[1];
+    const sz = _sculptFrameScratch[2];
 
     side[idx] = sx;
     side[idx + 1] = sy;
@@ -217,14 +215,9 @@ export function recomputeSingleStrandFrames(
     prevSy = sy;
     prevSz = sz;
 
-    // Stage 4 builds side = tangent × fiberNormal, so fiberNormal = side × tangent.
-    const fnx = sy * tz - sz * ty;
-    const fny = sz * tx - sx * tz;
-    const fnz = sx * ty - sy * tx;
-    const fnl = Math.hypot(fnx, fny, fnz) || 1;
-    fNorm[idx] = fnx / fnl;
-    fNorm[idx + 1] = fny / fnl;
-    fNorm[idx + 2] = fnz / fnl;
+    fNorm[idx] = _sculptFrameScratch[3];
+    fNorm[idx + 1] = _sculptFrameScratch[4];
+    fNorm[idx + 2] = _sculptFrameScratch[5];
   }
 }
 
@@ -651,13 +644,19 @@ export function applyScissorsCutStroke(
     bMinX: number,
     bMaxX: number,
     bMinY: number,
-    bMaxY: number
-  ) => {
+    bMaxY: number,
+    reflectAcrossX: number | null = null
+  ): number => {
+    let localMinDepth = Infinity;
     for (let s = 0; s < S; s++) {
       if (activeMask[s] === 0 || dirtyMask[s] !== 0) continue;
       const base = s * P * 3;
+      const rootX =
+        reflectAcrossX !== null
+          ? 2 * reflectAcrossX - cloud.positions[base]
+          : cloud.positions[base];
       let prevOk = projectLocalPointToScreen(
-        cloud.positions[base],
+        rootX,
         cloud.positions[base + 1],
         cloud.positions[base + 2],
         mvp,
@@ -668,8 +667,12 @@ export function applyScissorsCutStroke(
 
       for (let p = 0; p < P - 1; p++) {
         const iB = base + (p + 1) * 3;
+        const bx =
+          reflectAcrossX !== null
+            ? 2 * reflectAcrossX - cloud.positions[iB]
+            : cloud.positions[iB];
         const nextOk = projectLocalPointToScreen(
-          cloud.positions[iB],
+          bx,
           cloud.positions[iB + 1],
           cloud.positions[iB + 2],
           mvp,
@@ -703,9 +706,17 @@ export function applyScissorsCutStroke(
             );
             if (u >= 0) {
               const iA = base + p * 3;
-              const cx = cloud.positions[iA] + (cloud.positions[iB] - cloud.positions[iA]) * u;
-              const cy = cloud.positions[iA + 1] + (cloud.positions[iB + 1] - cloud.positions[iA + 1]) * u;
-              const cz = cloud.positions[iA + 2] + (cloud.positions[iB + 2] - cloud.positions[iA + 2]) * u;
+              const ax =
+                reflectAcrossX !== null
+                  ? 2 * reflectAcrossX - cloud.positions[iA]
+                  : cloud.positions[iA];
+              const cx = ax + (bx - ax) * u;
+              const cy =
+                cloud.positions[iA + 1] +
+                (cloud.positions[iB + 1] - cloud.positions[iA + 1]) * u;
+              const cz =
+                cloud.positions[iA + 2] +
+                (cloud.positions[iB + 2] - cloud.positions[iA + 2]) * u;
 
               if (
                 !config.affectThrough &&
@@ -717,6 +728,7 @@ export function applyScissorsCutStroke(
                   (cx - cam.pos.x) * cam.fwd.x +
                   (cy - cam.pos.y) * cam.fwd.y +
                   (cz - cam.pos.z) * cam.fwd.z;
+                if (viewDepth < localMinDepth) localMinDepth = viewDepth;
                 if (viewDepth < minDepth) minDepth = viewDepth;
                 candidates.push({
                   strand: s,
@@ -739,9 +751,10 @@ export function applyScissorsCutStroke(
         prevOk = nextOk;
       }
     }
+    return localMinDepth;
   };
 
-  evaluateCutLine(x0, y0, x1, y1, minX, maxX, minY, maxY);
+  evaluateCutLine(x0, y0, x1, y1, minX, maxX, minY, maxY, null);
 
   if (candidates.length === 0) {
     return { modifiedCount: 0, deletedCount: 0, dirtyMask };
@@ -766,57 +779,33 @@ export function applyScissorsCutStroke(
     if (res === 'deleted') deletedCount++;
   }
 
-  // Optional X-Mirror cut across nose symmetry plane
+  // Exact 3D X-Mirror cut across nose symmetry plane via reflected virtual camera projection
   if (config.mirrorX && volume && modifiedCount > 0) {
     const noseX = volume.semantics.noseTip[0];
-    // Compute mirrored screen endpoints from the average cut depth plane
-    const avgDepth = minDepth + depthThickness * 0.25;
-    const unprojectToLocal = (sx: number, sy: number): THREE.Vector3 => {
-      const ndcX = (sx / Math.max(1, ctx.width)) * 2 - 1;
-      const ndcY = 1 - (sy / Math.max(1, ctx.height)) * 2;
-      const worldH = ctx.isPerspective
-        ? 2 * Math.max(0.2, avgDepth) * Math.tan(ctx.fovRad * 0.5)
-        : ctx.orthoHeight;
-      const worldW = worldH * (ctx.width / Math.max(1, ctx.height));
-      return new THREE.Vector3()
-        .copy(cam.pos)
-        .addScaledVector(cam.fwd, avgDepth)
-        .addScaledVector(cam.right, ndcX * worldW * 0.5)
-        .addScaledVector(cam.up, ndcY * worldH * 0.5);
-    };
-
-    const p0 = unprojectToLocal(x0, y0);
-    const p1 = unprojectToLocal(x1, y1);
-    p0.x = 2 * noseX - p0.x;
-    p1.x = 2 * noseX - p1.x;
-
-    const m0: [number, number, number] = [0, 0, 0];
-    const m1: [number, number, number] = [0, 0, 0];
-    if (
-      projectLocalPointToScreen(p0.x, p0.y, p0.z, mvp, halfW, halfH, m0) &&
-      projectLocalPointToScreen(p1.x, p1.y, p1.z, mvp, halfW, halfH, m1)
-    ) {
-      const prevLen = candidates.length;
-      evaluateCutLine(
-        m0[0],
-        m0[1],
-        m1[0],
-        m1[1],
-        Math.min(m0[0], m1[0]) - 4,
-        Math.max(m0[0], m1[0]) + 4,
-        Math.min(m0[1], m1[1]) - 4,
-        Math.max(m0[1], m1[1]) + 4
-      );
-      for (let i = prevLen; i < candidates.length; i++) {
-        const c = candidates[i];
-        if (!config.affectThrough && c.viewDepth > minDepth + depthThickness * 1.25) {
-          continue;
-        }
-        const res = trimStrandAtSegment(cloud, c.strand, c.seg, c.u, activeMask);
-        dirtyMask[c.strand] = 1;
-        modifiedCount++;
-        if (res === 'deleted') deletedCount++;
+    const prevLen = candidates.length;
+    const mirrorMinDepth = evaluateCutLine(
+      x0,
+      y0,
+      x1,
+      y1,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      noseX
+    );
+    const refCutDepth = Number.isFinite(mirrorMinDepth)
+      ? Math.min(minDepth, mirrorMinDepth)
+      : minDepth;
+    for (let i = prevLen; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!config.affectThrough && c.viewDepth > refCutDepth + depthThickness) {
+        continue;
       }
+      const res = trimStrandAtSegment(cloud, c.strand, c.seg, c.u, activeMask);
+      dirtyMask[c.strand] = 1;
+      modifiedCount++;
+      if (res === 'deleted') deletedCount++;
     }
   }
 
@@ -870,21 +859,38 @@ export function applyBrushSculptDab(
   const smoothBuf = new Float32Array(P * 3);
   const proj: [number, number, number] = [0, 0, 0];
 
+  const safeModelScale = Math.max(1e-4, cam.modelScale);
+
   const runSinglePass = (
     cxPx: number,
     cyPx: number,
     dxPx: number,
-    dyPx: number
-  ) => {
-    // Pass 1: Find frontmost visible depth inside the 2D brush circle
+    dyPx: number,
+    overrideLocalMove?: [number, number, number],
+    skipAlreadyDirty = false,
+    allowCraniumOccluded = false
+  ): {
+    hit: boolean;
+    frontDepth: number;
+    depthSlice: number;
+    brushWorldRadius: number;
+    brushCenterX: number;
+    brushCenterY: number;
+    brushCenterZ: number;
+    moveX: number;
+    moveY: number;
+    moveZ: number;
+  } => {
+    // Pass 1: Find frontmost visible depth (in model-local units) inside the 2D brush circle
     let frontDepth = Infinity;
     let avgDepthSum = 0;
     let avgDepthCount = 0;
 
     for (let s = 0; s < S; s++) {
-      if (activeMask[s] === 0) continue;
+      if (activeMask[s] === 0 || (skipAlreadyDirty && dirtyMask[s] !== 0)) {
+        continue;
+      }
       const base = s * P * 3;
-      // Quick tip + mid + root check before full scan if needed
       for (let p = 1; p < P; p++) {
         const idx = base + p * 3;
         const x = cloud.positions[idx];
@@ -898,6 +904,7 @@ export function applyBrushSculptDab(
         if (sx * sx + sy * sy <= rPxSq) {
           if (
             !config.affectThrough &&
+            !allowCraniumOccluded &&
             isOccludedByCranium(x, y, z, cam.pos.x, cam.pos.y, cam.pos.z, volume)
           ) {
             continue;
@@ -914,45 +921,64 @@ export function applyBrushSculptDab(
     }
 
     if (avgDepthCount === 0 || !Number.isFinite(frontDepth)) {
-      return;
+      return {
+        hit: false,
+        frontDepth: Infinity,
+        depthSlice: 0,
+        brushWorldRadius: 0,
+        brushCenterX: 0,
+        brushCenterY: 0,
+        brushCenterZ: 0,
+        moveX: 0,
+        moveY: 0,
+        moveZ: 0,
+      };
     }
 
-    const refDepth = Math.max(0.25, frontDepth);
-    const worldVisibleH = ctx.isPerspective
+    // `frontDepth` is already in model-local units (`cam.pos` is in local space and `cam.fwd` is unit local);
+    // in orthographic mode `ctx.orthoHeight` is in world units so divide only `orthoHeight` by `safeModelScale`.
+    const refDepth = Math.max(0.1, frontDepth);
+    const localVisibleH = ctx.isPerspective
       ? 2 * refDepth * Math.tan(ctx.fovRad * 0.5)
-      : ctx.orthoHeight;
-    const worldPerPx = (worldVisibleH / Math.max(1, ctx.height)) / cam.modelScale;
-    const brushWorldRadius = rPx * worldPerPx;
+      : ctx.orthoHeight / safeModelScale;
+    const localPerPx = localVisibleH / Math.max(1, ctx.height);
+    const brushWorldRadius = rPx * localPerPx;
     const depthSlice = Math.max(0.08, brushWorldRadius * 1.45);
 
-    // 3D brush center in model-local space at `frontDepth + depthSlice * 0.25`
+    // 3D brush center in model-local space at `frontDepth + min(depthSlice * 0.28, 0.06)`
     const ndcX = (cxPx / Math.max(1, ctx.width)) * 2 - 1;
     const ndcY = 1 - (cyPx / Math.max(1, ctx.height)) * 2;
     const brushDepth = frontDepth + Math.min(depthSlice * 0.28, 0.06);
-    const planeH = ctx.isPerspective
-      ? 2 * Math.max(0.2, brushDepth) * Math.tan(ctx.fovRad * 0.5)
-      : ctx.orthoHeight;
-    const planeW = planeH * (ctx.width / Math.max(1, ctx.height));
+    const planeLocalH = ctx.isPerspective
+      ? 2 * Math.max(0.1, brushDepth) * Math.tan(ctx.fovRad * 0.5)
+      : ctx.orthoHeight / safeModelScale;
+    const planeLocalW = planeLocalH * (ctx.width / Math.max(1, ctx.height));
     const brushCenterX =
       cam.pos.x +
       cam.fwd.x * brushDepth +
-      (cam.right.x * (ndcX * planeW * 0.5) + cam.up.x * (ndcY * planeH * 0.5)) /
-        cam.modelScale;
+      cam.right.x * (ndcX * planeLocalW * 0.5) +
+      cam.up.x * (ndcY * planeLocalH * 0.5);
     const brushCenterY =
       cam.pos.y +
       cam.fwd.y * brushDepth +
-      (cam.right.y * (ndcX * planeW * 0.5) + cam.up.y * (ndcY * planeH * 0.5)) /
-        cam.modelScale;
+      cam.right.y * (ndcX * planeLocalW * 0.5) +
+      cam.up.y * (ndcY * planeLocalH * 0.5);
     const brushCenterZ =
       cam.pos.z +
       cam.fwd.z * brushDepth +
-      (cam.right.z * (ndcX * planeW * 0.5) + cam.up.z * (ndcY * planeH * 0.5)) /
-        cam.modelScale;
+      cam.right.z * (ndcX * planeLocalW * 0.5) +
+      cam.up.z * (ndcY * planeLocalH * 0.5);
 
-    // 3D comb displacement vector in model-local space
-    const moveX = (cam.right.x * dxPx - cam.up.x * dyPx) * worldPerPx;
-    const moveY = (cam.right.y * dxPx - cam.up.y * dyPx) * worldPerPx;
-    const moveZ = (cam.right.z * dxPx - cam.up.z * dyPx) * worldPerPx;
+    // 3D comb displacement vector in model-local space (or 3D X-mirrored displacement on symmetry pass)
+    const moveX = overrideLocalMove
+      ? overrideLocalMove[0]
+      : (cam.right.x * dxPx - cam.up.x * dyPx) * localPerPx;
+    const moveY = overrideLocalMove
+      ? overrideLocalMove[1]
+      : (cam.right.y * dxPx - cam.up.y * dyPx) * localPerPx;
+    const moveZ = overrideLocalMove
+      ? overrideLocalMove[2]
+      : (cam.right.z * dxPx - cam.up.z * dyPx) * localPerPx;
 
     const strength = THREE.MathUtils.clamp(config.strength, 0.05, 1.0);
     const cranX = volume ? volume.semantics.craniumCenter[0] : 0;
@@ -961,7 +987,9 @@ export function applyBrushSculptDab(
 
     // Pass 2: Mutate affected strands
     for (let s = 0; s < S; s++) {
-      if (activeMask[s] === 0) continue;
+      if (activeMask[s] === 0 || (skipAlreadyDirty && dirtyMask[s] !== 0)) {
+        continue;
+      }
       const base = s * P * 3;
 
       // Measure per-point weights inside the 2D brush circle
@@ -982,7 +1010,7 @@ export function applyBrushSculptDab(
         const dSq = sx * sx + sy * sy;
         if (dSq > rPxSq) continue;
 
-        if (!config.affectThrough) {
+        if (!config.affectThrough && !allowCraniumOccluded) {
           const depth =
             (x - cam.pos.x) * cam.fwd.x +
             (y - cam.pos.y) * cam.fwd.y +
@@ -1250,54 +1278,366 @@ export function applyBrushSculptDab(
       dirtyMask[s] = 1;
       modifiedCount++;
     }
+
+    return {
+      hit: true,
+      frontDepth,
+      depthSlice,
+      brushWorldRadius,
+      brushCenterX,
+      brushCenterY,
+      brushCenterZ,
+      moveX,
+      moveY,
+      moveZ,
+    };
   };
 
-  runSinglePass(cursorX, cursorY, deltaX, deltaY);
+  const primary = runSinglePass(cursorX, cursorY, deltaX, deltaY);
 
-  // X-Mirror Symmetry pass across anatomical nose plane (`noseTip[0]`)
-  if (config.mirrorX && volume) {
+  // True 3D X-Mirror Symmetry pass across anatomical nose plane (`X = noseTip[0]`):
+  // Projects X-reflected points `(2*noseX - x, y, z)` through the primary camera frustum so both
+  // front/three-quarter and ±90° side/profile views get exact symmetric weights, depth isolation,
+  // cranium occlusion, and 3D X-reflected displacement `(-moveX, moveY, moveZ)`!
+  if (config.mirrorX && volume && primary.hit) {
     const noseX = volume.semantics.noseTip[0];
-    // Find approximate mirror screen position by mirroring a reference 3D point on the cursor ray
-    const ndcX = (cursorX / Math.max(1, ctx.width)) * 2 - 1;
-    const ndcY = 1 - (cursorY / Math.max(1, ctx.height)) * 2;
-    const estDepth = Math.max(
-      0.5,
-      Math.hypot(
-        cam.pos.x - noseX,
-        cam.pos.y - volume.semantics.craniumCenter[1],
-        cam.pos.z - volume.semantics.craniumCenter[2]
-      )
-    );
-    const planeH = ctx.isPerspective
-      ? 2 * estDepth * Math.tan(ctx.fovRad * 0.5)
-      : ctx.orthoHeight;
-    const planeW = planeH * (ctx.width / Math.max(1, ctx.height));
+    const mirrorCenterX = 2 * noseX - primary.brushCenterX;
+    const mirrorCenterY = primary.brushCenterY;
+    const mirrorCenterZ = primary.brushCenterZ;
+    const brushWorldRadius = primary.brushWorldRadius;
+    const depthSlice = primary.depthSlice;
 
-    _tmpV
-      .copy(cam.pos)
-      .addScaledVector(cam.fwd, estDepth)
-      .addScaledVector(cam.right, (ndcX * planeW * 0.5) / cam.modelScale)
-      .addScaledVector(cam.up, (ndcY * planeH * 0.5) / cam.modelScale);
-
-    if (Math.abs(_tmpV.x - noseX) > 0.025) {
-      const mWorldX = 2 * noseX - _tmpV.x;
-      const mProj: [number, number, number] = [0, 0, 0];
-      if (
-        projectLocalPointToScreen(
-          mWorldX,
-          _tmpV.y,
-          _tmpV.z,
-          mvp,
-          halfW,
-          halfH,
-          mProj
-        )
-      ) {
-        // Compute mirrored drag vector in screen space
-        const dxMirror = -deltaX;
-        const dyMirror = deltaY;
-        runSinglePass(mProj[0], mProj[1], dxMirror, dyMirror);
+    // Measure mirrored frontDepth in reflected camera space so slight L/R asymmetry still isolates front layer
+    let mirrorFrontDepth = primary.frontDepth;
+    for (let s = 0; s < S; s++) {
+      if (activeMask[s] === 0 || dirtyMask[s] !== 0) continue;
+      const base = s * P * 3;
+      for (let p = 1; p < P; p++) {
+        const idx = base + p * 3;
+        const rx = 2 * noseX - cloud.positions[idx];
+        const ry = cloud.positions[idx + 1];
+        const rz = cloud.positions[idx + 2];
+        if (!projectLocalPointToScreen(rx, ry, rz, mvp, halfW, halfH, proj)) {
+          continue;
+        }
+        const sx = proj[0] - cursorX;
+        const sy = proj[1] - cursorY;
+        if (sx * sx + sy * sy <= rPxSq) {
+          if (
+            !config.affectThrough &&
+            isOccludedByCranium(rx, ry, rz, cam.pos.x, cam.pos.y, cam.pos.z, volume)
+          ) {
+            continue;
+          }
+          const d =
+            (rx - cam.pos.x) * cam.fwd.x +
+            (ry - cam.pos.y) * cam.fwd.y +
+            (rz - cam.pos.z) * cam.fwd.z;
+          if (d < mirrorFrontDepth) mirrorFrontDepth = d;
+        }
       }
+    }
+
+    const mMoveX = -primary.moveX;
+    const mMoveY = primary.moveY;
+    const mMoveZ = primary.moveZ;
+    const strength = THREE.MathUtils.clamp(config.strength, 0.05, 1.0);
+    const cranX = volume.semantics.craniumCenter[0];
+    const cranY = volume.semantics.craniumCenter[1];
+    const cranZ = volume.semantics.craniumCenter[2];
+
+    for (let s = 0; s < S; s++) {
+      // Skip strands already touched in primary pass so midline-straddling strokes never double-apply
+      if (activeMask[s] === 0 || dirtyMask[s] !== 0) continue;
+      const base = s * P * 3;
+      let maxWeight = 0;
+      let hitAny = false;
+      const pointWeights = new Float32Array(P);
+
+      for (let p = 1; p < P; p++) {
+        const idx = base + p * 3;
+        const rx = 2 * noseX - cloud.positions[idx];
+        const ry = cloud.positions[idx + 1];
+        const rz = cloud.positions[idx + 2];
+        if (!projectLocalPointToScreen(rx, ry, rz, mvp, halfW, halfH, proj)) {
+          continue;
+        }
+        const sx = proj[0] - cursorX;
+        const sy = proj[1] - cursorY;
+        const dSq = sx * sx + sy * sy;
+        if (dSq > rPxSq) continue;
+
+        if (!config.affectThrough) {
+          const depth =
+            (rx - cam.pos.x) * cam.fwd.x +
+            (ry - cam.pos.y) * cam.fwd.y +
+            (rz - cam.pos.z) * cam.fwd.z;
+          if (depth > mirrorFrontDepth + depthSlice) continue;
+          if (isOccludedByCranium(rx, ry, rz, cam.pos.x, cam.pos.y, cam.pos.z, volume)) {
+            continue;
+          }
+        }
+
+        const rNorm = Math.sqrt(dSq) / rPx;
+        const falloff = (1 - rNorm * rNorm) * (1 - rNorm * rNorm);
+        const rootRamp = p === 1 ? 0.38 : 1.0;
+        const w = falloff * rootRamp;
+        if (w > 1e-4) {
+          pointWeights[p] = w;
+          if (w > maxWeight) maxWeight = w;
+          hitAny = true;
+        }
+      }
+
+      if (!hitAny) continue;
+
+      if (config.tool === 'delete') {
+        if (maxWeight > 0.08) {
+          activeMask[s] = 0;
+          dirtyMask[s] = 1;
+          modifiedCount++;
+          deletedCount++;
+        }
+        continue;
+      }
+
+      if (config.tool === 'growShrink') {
+        const dir = effectiveInvert ? 1 : -1;
+        const scaleFactor = 1 + dir * strength * maxWeight * 0.095;
+        let origLen = 0;
+        for (let p = 0; p < P - 1; p++) {
+          const i0 = base + p * 3;
+          const i1 = i0 + 3;
+          origLen += Math.hypot(
+            cloud.positions[i1] - cloud.positions[i0],
+            cloud.positions[i1 + 1] - cloud.positions[i0 + 1],
+            cloud.positions[i1 + 2] - cloud.positions[i0 + 2]
+          );
+        }
+        const targetLen = origLen * scaleFactor;
+        if (dir < 0 && targetLen < 0.018) {
+          activeMask[s] = 0;
+          dirtyMask[s] = 1;
+          modifiedCount++;
+          deletedCount++;
+          continue;
+        }
+        if (dir < 0) {
+          let acc = 0;
+          let cutSeg = P - 2;
+          let cutU = 1;
+          for (let p = 0; p < P - 1; p++) {
+            const i0 = base + p * 3;
+            const i1 = i0 + 3;
+            const segL = Math.hypot(
+              cloud.positions[i1] - cloud.positions[i0],
+              cloud.positions[i1 + 1] - cloud.positions[i0 + 1],
+              cloud.positions[i1 + 2] - cloud.positions[i0 + 2]
+            );
+            if (acc + segL >= targetLen) {
+              cutSeg = p;
+              cutU =
+                segL > 1e-6
+                  ? Math.min(1, Math.max(0, (targetLen - acc) / segL))
+                  : 0;
+              break;
+            }
+            acc += segL;
+          }
+          const res = trimStrandAtSegment(cloud, s, cutSeg, cutU, activeMask);
+          dirtyMask[s] = 1;
+          modifiedCount++;
+          if (res === 'deleted') deletedCount++;
+        } else {
+          const maxAllowedLen = volume.semantics.faceUnit * 4.5;
+          if (origLen >= maxAllowedLen) continue;
+          const addLen = Math.min(
+            maxAllowedLen - origLen,
+            targetLen - origLen
+          );
+          if (addLen < 1e-4) continue;
+          const srcCount = P + 1;
+          const srcPos = new Float32Array(srcCount * 3);
+          const srcCol = new Float32Array(srcCount * 3);
+          const srcPnorm = new Float32Array(srcCount * 3);
+          const srcMeta = new Float32Array(srcCount * 3);
+          for (let p = 0; p < P; p++) {
+            const i = base + p * 3;
+            const d = p * 3;
+            srcPos[d] = cloud.positions[i];
+            srcPos[d + 1] = cloud.positions[i + 1];
+            srcPos[d + 2] = cloud.positions[i + 2];
+            srcCol[d] = cloud.colors[i];
+            srcCol[d + 1] = cloud.colors[i + 1];
+            srcCol[d + 2] = cloud.colors[i + 2];
+            srcPnorm[d] = cloud.proxyNormals[i];
+            srcPnorm[d + 1] = cloud.proxyNormals[i + 1];
+            srcPnorm[d + 2] = cloud.proxyNormals[i + 2];
+            srcMeta[d] = cloud.pointMeta[i];
+            srcMeta[d + 1] = cloud.pointMeta[i + 1];
+            srcMeta[d + 2] = cloud.pointMeta[i + 2];
+          }
+          const tipBase = base + (P - 1) * 3;
+          const prevBase = base + Math.max(0, P - 2) * 3;
+          let tx = cloud.positions[tipBase] - cloud.positions[prevBase];
+          let ty =
+            cloud.positions[tipBase + 1] -
+            cloud.positions[prevBase + 1] -
+            0.08 * addLen;
+          let tz = cloud.positions[tipBase + 2] - cloud.positions[prevBase + 2];
+          const tl = Math.hypot(tx, ty, tz) || 1;
+          tx /= tl;
+          ty /= tl;
+          tz /= tl;
+          const extD = P * 3;
+          srcPos[extD] = cloud.positions[tipBase] + tx * addLen;
+          srcPos[extD + 1] = cloud.positions[tipBase + 1] + ty * addLen;
+          srcPos[extD + 2] = cloud.positions[tipBase + 2] + tz * addLen;
+          srcCol[extD] = cloud.colors[tipBase];
+          srcCol[extD + 1] = cloud.colors[tipBase + 1];
+          srcCol[extD + 2] = cloud.colors[tipBase + 2];
+          srcPnorm[extD] = cloud.proxyNormals[tipBase];
+          srcPnorm[extD + 1] = cloud.proxyNormals[tipBase + 1];
+          srcPnorm[extD + 2] = cloud.proxyNormals[tipBase + 2];
+          srcMeta[extD] = cloud.pointMeta[tipBase];
+          srcMeta[extD + 1] = cloud.pointMeta[tipBase + 1];
+          srcMeta[extD + 2] = cloud.pointMeta[tipBase + 2];
+          resampleStrandInPlace(
+            cloud,
+            s,
+            srcPos,
+            srcCol,
+            srcPnorm,
+            srcMeta,
+            srcCount
+          );
+          if (config.avoidCollision) {
+            enforceHeadCollision(cloud.positions, base, P, volume);
+            recomputeSingleStrandFrames(cloud, s);
+          }
+          dirtyMask[s] = 1;
+          modifiedCount++;
+        }
+        continue;
+      }
+
+      if (config.preserveLength) {
+        for (let p = 0; p < P - 1; p++) {
+          const i0 = base + p * 3;
+          const i1 = i0 + 3;
+          restSegLens[p] = Math.max(
+            1e-5,
+            Math.hypot(
+              cloud.positions[i1] - cloud.positions[i0],
+              cloud.positions[i1 + 1] - cloud.positions[i0 + 1],
+              cloud.positions[i1 + 2] - cloud.positions[i0 + 2]
+            )
+          );
+        }
+      }
+
+      if (config.tool === 'comb') {
+        const combGain = 0.35 + strength * 0.95;
+        for (let p = 1; p < P; p++) {
+          const w = pointWeights[p] * combGain;
+          if (w <= 0) continue;
+          const idx = base + p * 3;
+          cloud.positions[idx] += mMoveX * w;
+          cloud.positions[idx + 1] += mMoveY * w;
+          cloud.positions[idx + 2] += mMoveZ * w;
+        }
+      } else if (config.tool === 'smooth') {
+        for (let p = 0; p < P; p++) {
+          const idx = base + p * 3;
+          smoothBuf[p * 3] = cloud.positions[idx];
+          smoothBuf[p * 3 + 1] = cloud.positions[idx + 1];
+          smoothBuf[p * 3 + 2] = cloud.positions[idx + 2];
+        }
+        for (let p = 1; p < P - 1; p++) {
+          const w = pointWeights[p] * strength * 0.55;
+          if (w <= 0) continue;
+          const idx = base + p * 3;
+          const avgX = 0.5 * (smoothBuf[(p - 1) * 3] + smoothBuf[(p + 1) * 3]);
+          const avgY =
+            0.5 * (smoothBuf[(p - 1) * 3 + 1] + smoothBuf[(p + 1) * 3 + 1]);
+          const avgZ =
+            0.5 * (smoothBuf[(p - 1) * 3 + 2] + smoothBuf[(p + 1) * 3 + 2]);
+          cloud.positions[idx] += (avgX - smoothBuf[p * 3]) * w;
+          cloud.positions[idx + 1] += (avgY - smoothBuf[p * 3 + 1]) * w;
+          cloud.positions[idx + 2] += (avgZ - smoothBuf[p * 3 + 2]) * w;
+        }
+        if (P >= 3 && pointWeights[P - 1] > 0) {
+          const wTip = pointWeights[P - 1] * strength * 0.38;
+          const iTip = base + (P - 1) * 3;
+          const extX = 2 * smoothBuf[(P - 2) * 3] - smoothBuf[(P - 3) * 3];
+          const extY =
+            2 * smoothBuf[(P - 2) * 3 + 1] - smoothBuf[(P - 3) * 3 + 1];
+          const extZ =
+            2 * smoothBuf[(P - 2) * 3 + 2] - smoothBuf[(P - 3) * 3 + 2];
+          cloud.positions[iTip] += (extX - smoothBuf[(P - 1) * 3]) * wTip;
+          cloud.positions[iTip + 1] +=
+            (extY - smoothBuf[(P - 1) * 3 + 1]) * wTip;
+          cloud.positions[iTip + 2] +=
+            (extZ - smoothBuf[(P - 1) * 3 + 2]) * wTip;
+        }
+      } else if (config.tool === 'pinch') {
+        const sign = effectiveInvert ? -1 : 1;
+        // Reflect camera view axis across X = noseX so mirrored pinch pulls in the mirrored tangent plane
+        const mFwdX = -cam.fwd.x;
+        const mFwdY = cam.fwd.y;
+        const mFwdZ = cam.fwd.z;
+        for (let p = 1; p < P; p++) {
+          const w = pointWeights[p] * strength * 0.14 * sign;
+          if (Math.abs(w) <= 1e-6) continue;
+          const idx = base + p * 3;
+          const vx = mirrorCenterX - cloud.positions[idx];
+          const vy = mirrorCenterY - cloud.positions[idx + 1];
+          const vz = mirrorCenterZ - cloud.positions[idx + 2];
+          const dFwd = vx * mFwdX + vy * mFwdY + vz * mFwdZ;
+          cloud.positions[idx] += (vx - mFwdX * dFwd) * w;
+          cloud.positions[idx + 1] += (vy - mFwdY * dFwd) * w;
+          cloud.positions[idx + 2] += (vz - mFwdZ * dFwd) * w;
+        }
+      } else if (config.tool === 'puff') {
+        const sign = effectiveInvert ? -1 : 1;
+        const puffAmp =
+          Math.max(0.012, brushWorldRadius * 0.24) * strength * sign;
+        for (let p = 1; p < P; p++) {
+          const w = pointWeights[p];
+          if (w <= 0) continue;
+          const idx = base + p * 3;
+          let rx = cloud.positions[idx] - cranX;
+          let ry = cloud.positions[idx + 1] - cranY;
+          let rz = cloud.positions[idx + 2] - cranZ;
+          const rl = Math.hypot(rx, ry, rz) || 1;
+          rx /= rl;
+          ry /= rl;
+          rz /= rl;
+          cloud.positions[idx] += rx * puffAmp * w;
+          cloud.positions[idx + 1] += ry * puffAmp * w;
+          cloud.positions[idx + 2] += rz * puffAmp * w;
+        }
+      }
+
+      if (config.preserveLength) {
+        enforceStrandLengthConstraint(cloud.positions, base, P, restSegLens, 3);
+      }
+      if (config.avoidCollision) {
+        enforceHeadCollision(cloud.positions, base, P, volume);
+        if (config.preserveLength) {
+          enforceStrandLengthConstraint(
+            cloud.positions,
+            base,
+            P,
+            restSegLens,
+            2
+          );
+        }
+      }
+
+      recomputeSingleStrandFrames(cloud, s);
+      dirtyMask[s] = 1;
+      modifiedCount++;
     }
   }
 

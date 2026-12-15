@@ -1,5 +1,7 @@
 export * from './types';
 export * from './presets';
+export * from './targetFitting';
+export * from './groomExportContract';
 export * from './serializers';
 export * from './alembicExporter';
 export {

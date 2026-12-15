@@ -1,3 +1,4 @@
+import type * as THREE from 'three';
 import type {
   ChaosPhysicsConfig,
   GroomCoordinateSpace,
@@ -5,6 +6,7 @@ import type {
   GroomExportFilter,
   GroomExportTransform,
   GroomGroupStrandCounts,
+  GroomPhysicalExportMetrics,
   GroomSculptConfig,
   GroomSculptToolId,
   HairRootPoint,
@@ -81,9 +83,20 @@ export interface HairViewportSettings {
   sunElevation: number;
 }
 
+export interface TargetHeadSummary {
+  name: string;
+  triangleCount: number;
+  scalpTriangleCount: number;
+  hasMeshUVs: boolean;
+  detectedUnit: 'm' | 'cm';
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+}
+
 export interface ExportPreviewConfig {
   enabled: boolean;
   showGuides: boolean;
+  showTargetHead?: boolean;
   transform: GroomExportTransform;
   filter: GroomExportFilter;
 }
@@ -161,11 +174,22 @@ export interface Mesh2HairPluginController {
   updatePhysicsConfig(nextPhysics: ChaosPhysicsConfig): void;
   triggerPhysicsImpulse(): void;
   resetPhysicsState(): void;
+  loadTargetHeadFromFile(file: File): Promise<TargetHeadSummary>;
+  setTargetHeadObject(
+    rawRoot: THREE.Object3D | null,
+    name?: string
+  ): TargetHeadSummary | null;
+  clearTargetHead(): void;
+  getTargetHeadSummary(): TargetHeadSummary | null;
   setExportPreview(config: ExportPreviewConfig): void;
   getExportBoundsCm(
     exportFilter?: GroomExportFilter | readonly number[] | null,
     exportTransform?: Partial<GroomExportTransform> | null
   ): GroomExportBoundsCm | null;
+  getPhysicalExportMetrics(
+    exportFilter?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): GroomPhysicalExportMetrics | null;
   exportHairGLB(
     filterOrIncludeMannequin?: boolean | GroomExportFilter,
     exportTransform?: Partial<GroomExportTransform> | null

@@ -1,3 +1,7 @@
+import {
+  computeCurvePointTangent,
+  stepNormalBishopFrame,
+} from '../strandFrameMath';
 import type {
   AnalyzedSurface,
   ExtractedMacroLock,
@@ -27,6 +31,7 @@ function createRng(seed: number): () => number {
 }
 
 function clamp(v: number, min: number, max: number): number {
+  if (!Number.isFinite(v)) return min;
   return v < min ? min : v > max ? max : v;
 }
 
@@ -78,7 +83,9 @@ interface LockSubClump {
 }
 
 const _skinProjScratch = new Float32Array(3);
-const _finalPosScratch = new Float32Array(128 * 3);
+let _finalPosScratch = new Float32Array(128 * 3);
+const _tracerTanScratch = new Float64Array(3);
+const _tracerFrameScratch = new Float64Array(6);
 
 /**
  * Resolves the effective generation paradigm (`flowField` Classic vs `macroLocks` Locks -> Length -> Detail).
@@ -146,14 +153,27 @@ function finalizeStrandGeometryAndAttributes(
   }
 ): void {
   const segments = pointsPerStrand - 1;
-  const baseOut = strandIndex * pointsPerStrand * 3;
+  const requiredFloats = pointsPerStrand * 3;
+  if (_finalPosScratch.length < requiredFloats) {
+    _finalPosScratch = new Float32Array(requiredFloats);
+  }
+  const baseOut = strandIndex * requiredFloats;
 
   cloudOut.strandGroupIds[strandIndex] = groupId;
   cloudOut.strandGuideFlags[strandIndex] = isGuide ? 1 : 0;
 
-  let prevNx = initNormalX;
-  let prevNy = initNormalY;
-  let prevNz = initNormalZ;
+  const initNl =
+    Math.hypot(initNormalX, initNormalY, initNormalZ) || 1;
+  const unitInitNx = initNormalX / initNl;
+  const unitInitNy = initNormalY / initNl;
+  const unitInitNz = initNormalZ / initNl;
+
+  let prevNx = unitInitNx;
+  let prevNy = unitInitNy;
+  let prevNz = unitInitNz;
+  let prevTx = 0;
+  let prevTy = -1;
+  let prevTz = 0;
 
   // Curl amplitude is anatomically smaller on short mustache, stubble & eyebrow fibers
   const zoneCurlScale =
@@ -174,52 +194,44 @@ function finalizeStrandGeometryAndAttributes(
   for (let p = 0; p < pointsPerStrand; p++) {
     const t = p / segments;
 
-    let tx: number;
-    let ty: number;
-    let tz: number;
-    if (p === 0) {
-      tx = rawPts[3] - rawPts[0];
-      ty = rawPts[4] - rawPts[1];
-      tz = rawPts[5] - rawPts[2];
-    } else if (p === segments) {
-      tx = rawPts[p * 3] - rawPts[(p - 1) * 3];
-      ty = rawPts[p * 3 + 1] - rawPts[(p - 1) * 3 + 1];
-      tz = rawPts[p * 3 + 2] - rawPts[(p - 1) * 3 + 2];
-    } else {
-      tx = rawPts[(p + 1) * 3] - rawPts[(p - 1) * 3];
-      ty = rawPts[(p + 1) * 3 + 1] - rawPts[(p - 1) * 3 + 1];
-      tz = rawPts[(p + 1) * 3 + 2] - rawPts[(p - 1) * 3 + 2];
-    }
-    const tLen = Math.hypot(tx, ty, tz) || 1;
-    tx /= tLen;
-    ty /= tLen;
-    tz /= tLen;
+    computeCurvePointTangent(
+      rawPts,
+      0,
+      pointsPerStrand,
+      p,
+      _tracerTanScratch,
+      prevTx,
+      prevTy,
+      prevTz
+    );
+    const tx = _tracerTanScratch[0];
+    const ty = _tracerTanScratch[1];
+    const tz = _tracerTanScratch[2];
+    prevTx = tx;
+    prevTy = ty;
+    prevTz = tz;
 
-    const nDotT = prevNx * tx + prevNy * ty + prevNz * tz;
-    let fnx = prevNx - nDotT * tx;
-    let fny = prevNy - nDotT * ty;
-    let fnz = prevNz - nDotT * tz;
-    const fnLen = Math.hypot(fnx, fny, fnz);
-    if (fnLen > 1e-5) {
-      fnx /= fnLen;
-      fny /= fnLen;
-      fnz /= fnLen;
-    } else {
-      fnx = initNormalX;
-      fny = initNormalY;
-      fnz = initNormalZ;
-    }
+    stepNormalBishopFrame(
+      tx,
+      ty,
+      tz,
+      prevNx,
+      prevNy,
+      prevNz,
+      unitInitNx,
+      unitInitNy,
+      unitInitNz,
+      _tracerFrameScratch
+    );
+    const sx = _tracerFrameScratch[0];
+    const sy = _tracerFrameScratch[1];
+    const sz = _tracerFrameScratch[2];
+    const fnx = _tracerFrameScratch[3];
+    const fny = _tracerFrameScratch[4];
+    const fnz = _tracerFrameScratch[5];
     prevNx = fnx;
     prevNy = fny;
     prevNz = fnz;
-
-    let sx = ty * fnz - tz * fny;
-    let sy = tz * fnx - tx * fnz;
-    let sz = tx * fny - ty * fnx;
-    const sLen = Math.hypot(sx, sy, sz) || 1;
-    sx /= sLen;
-    sy /= sLen;
-    sz /= sLen;
 
     let px = rawPts[p * 3];
     let py = rawPts[p * 3 + 1];
@@ -390,9 +402,12 @@ function finalizeStrandGeometryAndAttributes(
   }
 
   // Pass 2: Compute exact Bishop parallel-transport frames & shading attributes on finalized positions
-  prevNx = initNormalX;
-  prevNy = initNormalY;
-  prevNz = initNormalZ;
+  prevNx = unitInitNx;
+  prevNy = unitInitNy;
+  prevNz = unitInitNz;
+  prevTx = 0;
+  prevTy = -1;
+  prevTz = 0;
 
   for (let p = 0; p < pointsPerStrand; p++) {
     const t = p / segments;
@@ -402,52 +417,44 @@ function finalizeStrandGeometryAndAttributes(
     const py = _finalPosScratch[p * 3 + 1];
     const pz = _finalPosScratch[p * 3 + 2];
 
-    let tx: number;
-    let ty: number;
-    let tz: number;
-    if (p === 0) {
-      tx = _finalPosScratch[3] - px;
-      ty = _finalPosScratch[4] - py;
-      tz = _finalPosScratch[5] - pz;
-    } else if (p === segments) {
-      tx = px - _finalPosScratch[(p - 1) * 3];
-      ty = py - _finalPosScratch[(p - 1) * 3 + 1];
-      tz = pz - _finalPosScratch[(p - 1) * 3 + 2];
-    } else {
-      tx = _finalPosScratch[(p + 1) * 3] - _finalPosScratch[(p - 1) * 3];
-      ty = _finalPosScratch[(p + 1) * 3 + 1] - _finalPosScratch[(p - 1) * 3 + 1];
-      tz = _finalPosScratch[(p + 1) * 3 + 2] - _finalPosScratch[(p - 1) * 3 + 2];
-    }
-    const tLen = Math.hypot(tx, ty, tz) || 1;
-    tx /= tLen;
-    ty /= tLen;
-    tz /= tLen;
+    computeCurvePointTangent(
+      _finalPosScratch,
+      0,
+      pointsPerStrand,
+      p,
+      _tracerTanScratch,
+      prevTx,
+      prevTy,
+      prevTz
+    );
+    const tx = _tracerTanScratch[0];
+    const ty = _tracerTanScratch[1];
+    const tz = _tracerTanScratch[2];
+    prevTx = tx;
+    prevTy = ty;
+    prevTz = tz;
 
-    const nDotT = prevNx * tx + prevNy * ty + prevNz * tz;
-    let fnx = prevNx - nDotT * tx;
-    let fny = prevNy - nDotT * ty;
-    let fnz = prevNz - nDotT * tz;
-    const fnLen = Math.hypot(fnx, fny, fnz);
-    if (fnLen > 1e-5) {
-      fnx /= fnLen;
-      fny /= fnLen;
-      fnz /= fnLen;
-    } else {
-      fnx = initNormalX;
-      fny = initNormalY;
-      fnz = initNormalZ;
-    }
+    stepNormalBishopFrame(
+      tx,
+      ty,
+      tz,
+      prevNx,
+      prevNy,
+      prevNz,
+      unitInitNx,
+      unitInitNy,
+      unitInitNz,
+      _tracerFrameScratch
+    );
+    const sx = _tracerFrameScratch[0];
+    const sy = _tracerFrameScratch[1];
+    const sz = _tracerFrameScratch[2];
+    const fnx = _tracerFrameScratch[3];
+    const fny = _tracerFrameScratch[4];
+    const fnz = _tracerFrameScratch[5];
     prevNx = fnx;
     prevNy = fny;
     prevNz = fnz;
-
-    let sx = ty * fnz - tz * fny;
-    let sy = tz * fnx - tx * fnz;
-    let sz = tx * fny - ty * fnx;
-    const sLen = Math.hypot(sx, sy, sz) || 1;
-    sx /= sLen;
-    sy /= sLen;
-    sz /= sLen;
 
     let cr = rootCr;
     let cg = rootCg;
@@ -563,7 +570,9 @@ function expandMacroLockStrands(
   const lockDisarray = clamp(config.lockInternalDisarray ?? 0.52, 0, 1);
   const lockRootLift = clamp(config.lockRootLift ?? 0.45, 0, 1);
   const rootShingling = clamp(config.rootShingling ?? 0.82, 0, 1);
-  const basalRatioConfig = clamp(config.scalpUnderlayerRatio ?? 0.3, 0, 0.55);
+  // Keep primary macro-lock basal cushion constant at its 0.3 baseline so adjusting `scalpUnderlayerRatio`
+  // strictly controls the additive `< 2 cm` short scalp coverage layer without altering long lock silhouettes.
+  const basalRatioConfig = 0.3;
   const userLengthMod = clamp(config.strandLength / 0.215, 0.45, 1.32);
 
   const {
@@ -2722,11 +2731,668 @@ function traceFlowFieldSubset(
 }
 
 /**
+ * Generates an additive short scalp coverage under-layer (`groupId = 0`, `< 2 cm`, `~6.5 mm` median length,
+ * `~0.58x` physical root caliber `~0.06 mm`) directly from the active scalp hair mask and styled hair flow directions:
+ * - Preserves 100% of the primary long locks' silhouette, strand count, and PRNG sequence.
+ * - Strictly excludes forehead, ears, and facial zones (`1..4`).
+ * - Applies smooth density and length fade borders above the ears (supra-auricular arch) and on the occipital nape (`на затылке`).
+ * - Visible in both **Result** (`TracedStrandCloud` -> `buildHairBufferGeometry`) and **both exports** (`.ABC` & Blender Bundle),
+ *   contributing its own stratified simulation guide curves (`strandGuideFlags = 1`).
+ */
+function traceScalpShortCoverageLayer(
+  shortBudget: number,
+  startStrandOffset: number,
+  pointsPerStrand: number,
+  surface: AnalyzedSurface,
+  volume: SegmentedHairVolume,
+  config: StrandTraceConfig,
+  hitScratch: NearestSurfaceQuery,
+  strandWidthScales: Float32Array,
+  cloudOut: {
+    positions: Float32Array;
+    tangents: Float32Array;
+    sideVectors: Float32Array;
+    fiberNormals: Float32Array;
+    proxyNormals: Float32Array;
+    colors: Float32Array;
+    pointMeta: Float32Array;
+    strandGroupIds: Uint8Array;
+    strandGuideFlags: Uint8Array;
+  }
+): number {
+  if (shortBudget <= 0) return 0;
+
+  const {
+    activeSampleIndices,
+    sampleGroupIds,
+    inferredRootPositions,
+    inferredRootNormals,
+    sampleFlowDirections,
+    sampleCleanColors,
+    semantics,
+    macroLocks,
+    projectOutsideMannequinSkin,
+  } = volume;
+  const { samples } = surface;
+  const triangleLockIds = macroLocks.triangleLockIds;
+  const locks = macroLocks.locks;
+
+  const [noseX] = semantics.noseTip;
+  const [cranCx, cranCy, cranCz] = semantics.craniumCenter;
+  const [rawCranRx, rawCranRy, rawCranRz] = semantics.craniumRadii;
+  const cranRx = Math.max(0.06, rawCranRx);
+  const cranRy = Math.max(0.06, rawCranRy);
+  const cranRz = Math.max(0.06, rawCranRz);
+  const cranMeanR = (cranRx + cranRy + cranRz) / 3;
+
+  const [earCx, earCy, earCz] = semantics.earCenter;
+  const [rawEarRx, rawEarRy, rawEarRz] = semantics.earRadii;
+  const earRx = Math.max(0.018, rawEarRx);
+  const earRy = Math.max(0.026, rawEarRy);
+  const earRz = Math.max(0.02, rawEarRz);
+
+  const faceUnit = Math.max(0.14, semantics.faceUnit);
+  const foreheadHairlineY = semantics.foreheadHairlineY;
+  const browY = semantics.browY;
+  const chinY = semantics.chinY;
+  // Physical 1 mm in normalized portrait coordinates (`faceUnit` corresponds to ~74 mm forehead-hairline-to-nose-tip)
+  const oneMmNorm = faceUnit / 74;
+
+  const AZ_BINS = 36;
+  const EL_BINS = 18;
+  const SCALP_CELLS = AZ_BINS * EL_BINS;
+  const lowerDomeFloorY = chinY + faceUnit * 0.055;
+  const domeTopY = cranCy + cranRy * 1.22;
+  const domeSpanY = Math.max(0.08, domeTopY - lowerDomeFloorY);
+
+  const evaluateFrontalHairlineFloorY = (x: number): number => {
+    const uLat = Math.abs(x - noseX) / cranRx;
+    return (
+      foreheadHairlineY +
+      faceUnit *
+        (0.028 * Math.max(0, 1 - uLat * uLat) -
+          0.045 * smoothstep(0.62, 0.92, uLat))
+    );
+  };
+
+  const evaluateEarNormalizedDist = (
+    x: number,
+    y: number,
+    z: number,
+    padScale: number
+  ): number => {
+    const sideEarX = x >= noseX ? noseX + earCx : noseX - earCx;
+    return Math.hypot(
+      (x - sideEarX) / (earRx * padScale),
+      (y - earCy) / (earRy * padScale),
+      (z - earCz) / (earRz * padScale)
+    );
+  };
+
+  const isExcludedForeheadEarOrFace = (
+    rx: number,
+    ry: number,
+    rz: number,
+    triX: number,
+    triY: number,
+    triZ: number
+  ): boolean => {
+    // 1. Hard lower neck / sub-mandibular cut
+    if (ry < lowerDomeFloorY || triY < chinY + faceUnit * 0.035) {
+      return true;
+    }
+
+    const uLat = Math.abs(rx - noseX) / cranRx;
+
+    // 2. Hard forehead & facial-zone exclusion (even if bangs overhang the forehead!)
+    if (rz > cranCz + cranRz * 0.06 && uLat < 0.92) {
+      const frontalFloorY = evaluateFrontalHairlineFloorY(rx);
+      if (ry < frontalFloorY) return true;
+      if (uLat < 0.76 && triY < foreheadHairlineY - faceUnit * 0.012) {
+        return true;
+      }
+    }
+    if (rz > cranCz - cranRz * 0.04 && ry < browY + faceUnit * 0.09 && uLat < 0.84) {
+      return true;
+    }
+    if (rz > cranCz && ry < foreheadHairlineY && uLat < 0.88) {
+      const barrierZ = semantics.getFaceSkinBarrierZ(rx, ry);
+      if (Number.isFinite(barrierZ) && rz >= barrierZ - faceUnit * 0.065) {
+        return true;
+      }
+    }
+
+    // 3. Hard ear pinna & infra-auricular exclusion
+    const dEarRoot = evaluateEarNormalizedDist(rx, ry, rz, 1.18);
+    const dEarTri = evaluateEarNormalizedDist(triX, triY, triZ, 1.12);
+    if (Math.min(dEarRoot, dEarTri) < 1.04) {
+      return true;
+    }
+    if (
+      uLat > 0.76 &&
+      Math.abs(rz - earCz) < earRz * 1.26 &&
+      ry < earCy + earRy * 0.76
+    ) {
+      return true;
+    }
+
+    return false;
+  };
+
+  // Pass 1: Collect strictly valid dermal scalp candidates (`groupId === 0`) and measure per-azimuth lower hairline contour
+  const candActivePos: number[] = [];
+  const candAzBin: number[] = [];
+  const candCellIdx: number[] = [];
+  const candProjArea: number[] = [];
+  const candEarDist: number[] = [];
+  const azMinY = new Float32Array(AZ_BINS).fill(Number.POSITIVE_INFINITY);
+
+  for (let i = 0; i < activeSampleIndices.length; i++) {
+    if (sampleGroupIds[i] !== 0) continue;
+    const tIdx = activeSampleIndices[i];
+    if (volume.triangleZoneIds[tIdx] !== 0) continue;
+
+    const tri = samples[tIdx];
+    if (tri.area < 1e-9 || tri.cavity > 0.78) continue;
+
+    const irx = inferredRootPositions[i * 3];
+    const iry = inferredRootPositions[i * 3 + 1];
+    const irz = inferredRootPositions[i * 3 + 2];
+
+    if (
+      isExcludedForeheadEarOrFace(irx, iry, irz, tri.px, tri.py, tri.pz)
+    ) {
+      continue;
+    }
+
+    // Reject free-hanging outer lock tips far from the cranial dermis & inward-facing underside cavities
+    const qCran = Math.hypot(
+      (irx - cranCx) / cranRx,
+      (iry - cranCy) / cranRy,
+      (irz - cranCz) / cranRz
+    );
+    if (qCran > 1.34 || qCran < 0.56) continue;
+
+    const rnx = inferredRootNormals[i * 3];
+    const rny = inferredRootNormals[i * 3 + 1];
+    const rnz = inferredRootNormals[i * 3 + 2];
+    const rInner = Math.max(
+      0.035,
+      Math.hypot(irx - cranCx, iry - cranCy, irz - cranCz)
+    );
+    const radDot =
+      ((irx - cranCx) * rnx + (iry - cranCy) * rny + (irz - cranCz) * rnz) /
+      rInner;
+    if (radDot < 0.16) continue;
+
+    const outerDot =
+      (tri.px - cranCx) * tri.pnx +
+      (tri.py - cranCy) * tri.pny +
+      (tri.pz - cranCz) * tri.pnz;
+    if (tri.py < earCy + earRy * 0.5 && outerDot < -0.015) continue;
+
+    const cosTilt = Math.max(
+      0.16,
+      Math.abs(tri.nx * rnx + tri.ny * rny + tri.nz * rnz)
+    );
+    const rOuter = Math.max(
+      0.04,
+      Math.hypot(tri.px - cranCx, tri.py - cranCy, tri.pz - cranCz)
+    );
+    const sphereShrink = clamp(
+      (rInner / rOuter) * (rInner / rOuter),
+      0.28,
+      1.15
+    );
+    const projArea = tri.area * cosTilt * sphereShrink;
+    if (projArea <= 1e-11) continue;
+
+    const az = Math.atan2(irx - cranCx, irz - cranCz);
+    const azNorm = clamp((az + Math.PI) / (Math.PI * 2), 0, 0.999999);
+    const elNorm = clamp((iry - lowerDomeFloorY) / domeSpanY, 0, 0.999999);
+    const azIdx = Math.floor(azNorm * AZ_BINS);
+    const elIdx = Math.floor(elNorm * EL_BINS);
+    const cellIdx = elIdx * AZ_BINS + azIdx;
+
+    const dEar = Math.min(
+      evaluateEarNormalizedDist(irx, iry, irz, 1.18),
+      evaluateEarNormalizedDist(tri.px, tri.py, tri.pz, 1.12)
+    );
+
+    if (iry < azMinY[azIdx]) {
+      azMinY[azIdx] = iry;
+    }
+
+    candActivePos.push(i);
+    candAzBin.push(azIdx);
+    candCellIdx.push(cellIdx);
+    candProjArea.push(projArea);
+    candEarDist.push(dEar);
+  }
+
+  if (candActivePos.length === 0) return 0;
+
+  // Fill any empty azimuth bins in `azMinY` and circular-smooth 3 passes for a continuous occipital nape contour
+  let fallbackNapeY = chinY + faceUnit * 0.14;
+  let sumMinY = 0;
+  let cntMinY = 0;
+  for (let a = 0; a < AZ_BINS; a++) {
+    if (Number.isFinite(azMinY[a])) {
+      sumMinY += azMinY[a];
+      cntMinY++;
+    }
+  }
+  if (cntMinY > 0) fallbackNapeY = sumMinY / cntMinY;
+
+  const smoothNapeFloorY = new Float32Array(AZ_BINS);
+  const smoothScratch = new Float32Array(AZ_BINS);
+  for (let a = 0; a < AZ_BINS; a++) {
+    smoothNapeFloorY[a] = Number.isFinite(azMinY[a])
+      ? azMinY[a]
+      : fallbackNapeY;
+  }
+  for (let pass = 0; pass < 3; pass++) {
+    for (let a = 0; a < AZ_BINS; a++) {
+      const prev = smoothNapeFloorY[(a - 1 + AZ_BINS) % AZ_BINS];
+      const curr = smoothNapeFloorY[a];
+      const next = smoothNapeFloorY[(a + 1) % AZ_BINS];
+      smoothScratch[a] = prev * 0.25 + curr * 0.5 + next * 0.25;
+    }
+    smoothNapeFloorY.set(smoothScratch);
+  }
+
+  // Pass 2: Compute smooth supra-auricular & occipital nape border fade + 2D spherical-stratified sampling weights
+  const candCount = candActivePos.length;
+  const candFade = new Float32Array(candCount);
+  const cellAreaSum = new Float64Array(SCALP_CELLS);
+
+  for (let k = 0; k < candCount; k++) {
+    const i = candActivePos[k];
+    const irx = inferredRootPositions[i * 3];
+    const iry = inferredRootPositions[i * 3 + 1];
+    const irz = inferredRootPositions[i * 3 + 2];
+    const azIdx = candAzBin[k];
+    const dEar = candEarDist[k];
+    const uLat = Math.abs(irx - noseX) / cranRx;
+
+    // 1) Smooth Supra-Auricular Fade (above & around the ear arch)
+    let earFade = smoothstep(1.04, 1.72, dEar);
+    if (uLat > 0.72 && Math.abs(irz - earCz) < earRz * 1.42) {
+      const aboveEarNorm = (iry - (earCy + earRy * 0.76)) / faceUnit;
+      earFade = Math.min(earFade, smoothstep(0.0, 0.25, aboveEarNorm));
+    }
+
+    // 2) Smooth Occipital Nape Fade (`на затылке`)
+    let napeFade = 1.0;
+    if (irz < earCz + earRz * 0.6) {
+      const postWeight = smoothstep(
+        earCz + earRz * 0.6,
+        cranCz - cranRz * 0.14,
+        irz
+      );
+      const localNapeFloor = Math.max(lowerDomeFloorY, smoothNapeFloorY[azIdx]);
+      const rawNape = smoothstep(
+        localNapeFloor,
+        localNapeFloor + faceUnit * 0.3,
+        iry
+      );
+      napeFade = 1 - postWeight * (1 - rawNape);
+    }
+
+    // 3) Smooth Anterior Hairline Edge (above forehead exclusion line)
+    let antFade = 1.0;
+    if (irz > cranCz + cranRz * 0.06 && uLat < 0.92) {
+      const frontalFloor = evaluateFrontalHairlineFloorY(irx);
+      antFade = smoothstep(frontalFloor, frontalFloor + faceUnit * 0.13, iry);
+    }
+
+    const fade = clamp(Math.min(earFade, napeFade, antFade), 0, 1);
+    candFade[k] = fade;
+    if (fade > 0.015) {
+      cellAreaSum[candCellIdx[k]] += candProjArea[k];
+    }
+  }
+
+  let occupiedCells = 0;
+  let sumOccupiedArea = 0;
+  for (let c = 0; c < SCALP_CELLS; c++) {
+    if (cellAreaSum[c] > 1e-11) {
+      occupiedCells++;
+      sumOccupiedArea += cellAreaSum[c];
+    }
+  }
+  if (occupiedCells === 0 || sumOccupiedArea <= 1e-11) return 0;
+  const meanCellArea = sumOccupiedArea / occupiedCells;
+
+  const cumWeights = new Float64Array(candCount);
+  let weightTotal = 0;
+  for (let k = 0; k < candCount; k++) {
+    const fade = candFade[k];
+    if (fade <= 0.015) {
+      cumWeights[k] = weightTotal;
+      continue;
+    }
+    const cellIdx = candCellIdx[k];
+    const elIdx = (cellIdx / AZ_BINS) | 0;
+    const lat = ((elIdx + 0.5) / EL_BINS) * 1.35 - 0.35;
+    const bandCos = Math.max(0.28, Math.cos(clamp(lat, -1.2, 1.35)));
+    const targetCellArea = meanCellArea * bandCos;
+    const cellShare =
+      (candProjArea[k] / Math.max(1e-11, cellAreaSum[cellIdx])) * targetCellArea;
+    // 80% uniformized 2D spherical cranial coverage + 20% local projected area, modulated by smooth border fade
+    const densityFade = 0.16 + 0.84 * fade;
+    const w = (0.8 * cellShare + 0.2 * candProjArea[k]) * densityFade;
+    weightTotal += w;
+    cumWeights[k] = weightTotal;
+  }
+
+  if (weightTotal <= 1e-11) return 0;
+
+  // Independent deterministic PRNG so primary long locks are 100% invariant
+  const shortRng = createRng((config.seed ^ 0x5ca19bed) >>> 0);
+  const segments = pointsPerStrand - 1;
+  const rawPts = new Float32Array(pointsPerStrand * 3);
+  const texW = clamp(config.textureFlowWeight ?? 0.35, 0, 1) * 0.55;
+  const targetShortGuides = Math.min(
+    180,
+    Math.max(24, Math.round(shortBudget * 0.008))
+  );
+  const guideStride = Math.max(1, Math.floor(shortBudget / targetShortGuides));
+
+  let emitted = 0;
+  const maxAttempts = shortBudget * 3;
+  let attempts = 0;
+
+  while (emitted < shortBudget && attempts < maxAttempts) {
+    attempts++;
+    const pick = pickByCumulativeWeight(cumWeights, shortRng() * weightTotal);
+    const fade = candFade[pick];
+    if (fade <= 0.015) continue;
+
+    const activePos = candActivePos[pick];
+    const tIdx = activeSampleIndices[activePos];
+    const tri = samples[tIdx];
+
+    const irx = inferredRootPositions[activePos * 3];
+    const iry = inferredRootPositions[activePos * 3 + 1];
+    const irz = inferredRootPositions[activePos * 3 + 2];
+
+    let rnx = inferredRootNormals[activePos * 3];
+    let rny = inferredRootNormals[activePos * 3 + 1];
+    let rnz = inferredRootNormals[activePos * 3 + 2];
+    const rnl = Math.hypot(rnx, rny, rnz) || 1;
+    rnx /= rnl;
+    rny /= rnl;
+    rnz /= rnl;
+
+    // Build orthonormal tangent basis `(e1, e2)` around `rn` for uniform 2D dermal disk jitter
+    let refX = 0;
+    let refY = 1;
+    let refZ = 0;
+    if (Math.abs(rny) > 0.9) {
+      refX = 1;
+      refY = 0;
+    }
+    let e1x = refY * rnz - refZ * rny;
+    let e1y = refZ * rnx - refX * rnz;
+    let e1z = refX * rny - refY * rnx;
+    const e1l = Math.hypot(e1x, e1y, e1z) || 1;
+    e1x /= e1l;
+    e1y /= e1l;
+    e1z /= e1l;
+    const e2x = rny * e1z - rnz * e1y;
+    const e2y = rnz * e1x - rnx * e1z;
+    const e2z = rnx * e1y - rny * e1x;
+
+    const jitterMaxR = Math.min(
+      faceUnit * 0.052,
+      Math.max(oneMmNorm * 1.6, Math.sqrt(tri.area) * 0.68)
+    );
+    const jr = Math.sqrt(shortRng()) * jitterMaxR;
+    const jTheta = shortRng() * Math.PI * 2;
+    const du = Math.cos(jTheta) * jr;
+    const dv = Math.sin(jTheta) * jr;
+    const domePull = (jr * jr) / (2 * Math.max(0.06, cranMeanR));
+
+    let rx0 = irx + e1x * du + e2x * dv - rnx * domePull + rnx * (0.2 * oneMmNorm);
+    let ry0 = iry + e1y * du + e2y * dv - rny * domePull + rny * (0.2 * oneMmNorm);
+    let rz0 = irz + e1z * du + e2z * dv - rnz * domePull + rnz * (0.2 * oneMmNorm);
+
+    const isAboveEarRoot = ry0 >= earCy + earRy * 0.72;
+    if (
+      projectOutsideMannequinSkin &&
+      projectOutsideMannequinSkin(
+        rx0,
+        ry0,
+        rz0,
+        0.0011,
+        _skinProjScratch,
+        isAboveEarRoot
+      )
+    ) {
+      rx0 = _skinProjScratch[0];
+      ry0 = _skinProjScratch[1];
+      rz0 = _skinProjScratch[2];
+    }
+
+    // Re-verify jittered dermal root never crossed into forehead, ear, or face
+    if (isExcludedForeheadEarOrFace(rx0, ry0, rz0, tri.px, tri.py, tri.pz)) {
+      continue;
+    }
+
+    // Recompute local outward normal smoothly around cranial dome at jittered root
+    let lnx = rnx * 0.72 + ((rx0 - cranCx) / cranRx) * 0.28;
+    let lny = rny * 0.72 + ((ry0 - cranCy) / cranRy) * 0.28;
+    let lnz = rnz * 0.72 + ((rz0 - cranCz) / cranRz) * 0.28;
+    const lnl = Math.hypot(lnx, lny, lnz) || 1;
+    lnx /= lnl;
+    lny /= lnl;
+    lnz /= lnl;
+
+    // Styled hair flow direction: blend solved 3D hair flow + texture flow + owning Macro-Lock root tangent
+    const sfx = sampleFlowDirections[activePos * 3];
+    const sfy = sampleFlowDirections[activePos * 3 + 1];
+    const sfz = sampleFlowDirections[activePos * 3 + 2];
+
+    let fx = sfx * (1 - texW) + tri.ftx * texW;
+    let fy = sfy * (1 - texW) + tri.fty * texW;
+    let fz = sfz * (1 - texW) + tri.ftz * texW;
+
+    const lockId = triangleLockIds.length > tIdx ? triangleLockIds[tIdx] : -1;
+    if (lockId >= 0 && lockId < locks.length) {
+      const lk = locks[lockId];
+      let ltx = lk.spineTangents[0];
+      let lty = lk.spineTangents[1];
+      let ltz = lk.spineTangents[2];
+      if (fx * ltx + fy * lty + fz * ltz < 0) {
+        ltx = -ltx;
+        lty = -lty;
+        ltz = -ltz;
+      }
+      fx = fx * 0.56 + ltx * 0.44;
+      fy = fy * 0.56 + lty * 0.44;
+      fz = fz * 0.56 + ltz * 0.44;
+    }
+
+    // Project flow onto local scalp tangent plane
+    const fDotN = fx * lnx + fy * lny + fz * lnz;
+    fx -= fDotN * lnx;
+    fy -= fDotN * lny;
+    fz -= fDotN * lnz;
+    let fl = Math.hypot(fx, fy, fz);
+    if (fl < 1e-5) {
+      fx = e1x;
+      fy = e1y;
+      fz = e1z;
+      fl = 1;
+    } else {
+      fx /= fl;
+      fy /= fl;
+      fz /= fl;
+    }
+
+    // Subtle natural follicular azimuth micro-variance (±7.5 deg) so short coverage doesn't look machine-combed
+    const bx = lny * fz - lnz * fy;
+    const by = lnz * fx - lnx * fz;
+    const bz = lnx * fy - lny * fx;
+    const yawJitter = (shortRng() - 0.5) * 0.26;
+    const cosY = Math.cos(yawJitter);
+    const sinY = Math.sin(yawJitter);
+    let tx = fx * cosY + bx * sinY;
+    let ty = fy * cosY + by * sinY;
+    let tz = fz * cosY + bz * sinY;
+    const tl = Math.hypot(tx, ty, tz) || 1;
+    tx /= tl;
+    ty /= tl;
+    tz /= tl;
+
+    // Physical length: ~4.3..8.8 mm (median ~6.5 mm, strictly < 1.4 cm), smoothly tapered at supra-auricular & nape borders
+    const lengthMm = (4.3 + 4.5 * shortRng()) * (0.54 + 0.46 * fade);
+    const totalArcLen = lengthMm * oneMmNorm;
+    const segStep = totalArcLen / segments;
+
+    // Acute follicular emergence (16°..22° at root -> 4° shingled lay-down along styled flow)
+    const elevRoot = 0.28 + 0.1 * shortRng();
+    const elevTip = 0.065;
+
+    rawPts[0] = rx0;
+    rawPts[1] = ry0;
+    rawPts[2] = rz0;
+
+    let curX = rx0;
+    let curY = ry0;
+    let curZ = rz0;
+    let curNx = lnx;
+    let curNy = lny;
+    let curNz = lnz;
+    let curTx = tx;
+    let curTy = ty;
+    let curTz = tz;
+
+    for (let p = 1; p < pointsPerStrand; p++) {
+      const t = p / segments;
+      const elev = elevRoot * (1 - smoothstep(0.0, 0.85, t)) + elevTip;
+      const cosE = Math.cos(elev);
+      const sinE = Math.sin(elev);
+
+      let stepDx = curTx * cosE + curNx * sinE;
+      let stepDy = curTy * cosE + curNy * sinE - 0.045 * t;
+      let stepDz = curTz * cosE + curNz * sinE;
+      const sdl = Math.hypot(stepDx, stepDy, stepDz) || 1;
+      stepDx /= sdl;
+      stepDy /= sdl;
+      stepDz /= sdl;
+
+      curX += stepDx * segStep;
+      curY += stepDy * segStep;
+      curZ += stepDz * segStep;
+
+      if (
+        projectOutsideMannequinSkin &&
+        projectOutsideMannequinSkin(
+          curX,
+          curY,
+          curZ,
+          0.0013 + 0.0005 * t,
+          _skinProjScratch,
+          isAboveEarRoot
+        )
+      ) {
+        curX = _skinProjScratch[0];
+        curY = _skinProjScratch[1];
+        curZ = _skinProjScratch[2];
+      }
+
+      rawPts[p * 3] = curX;
+      rawPts[p * 3 + 1] = curY;
+      rawPts[p * 3 + 2] = curZ;
+
+      // Update local dome normal & transport flow tangent around convex skull curvature
+      let nnx = lnx * 0.55 + ((curX - cranCx) / cranRx) * 0.45;
+      let nny = lny * 0.55 + ((curY - cranCy) / cranRy) * 0.45;
+      let nnz = lnz * 0.55 + ((curZ - cranCz) / cranRz) * 0.45;
+      const nnl = Math.hypot(nnx, nny, nnz) || 1;
+      curNx = nnx / nnl;
+      curNy = nny / nnl;
+      curNz = nnz / nnl;
+
+      const td = curTx * curNx + curTy * curNy + curTz * curNz;
+      let ntx = curTx - td * curNx;
+      let nty = curTy - td * curNy;
+      let ntz = curTz - td * curNz;
+      const ntl = Math.hypot(ntx, nty, ntz);
+      if (ntl > 1e-5) {
+        curTx = ntx / ntl;
+        curTy = nty / ntl;
+        curTz = ntz / ntl;
+      }
+    }
+
+    const outStrandIdx = startStrandOffset + emitted;
+    // Thinner physical & stylized fiber caliber (~0.56x..0.64x of long hair -> ~0.06 mm vs ~0.10 mm)
+    strandWidthScales[outStrandIdx] = 0.54 + 0.1 * fade;
+
+    const shadeJitter = 0.95 + 0.09 * shortRng();
+    const rootCr = clamp(sampleCleanColors[activePos * 3] * shadeJitter, 0, 1);
+    const rootCg = clamp(
+      sampleCleanColors[activePos * 3 + 1] * shadeJitter,
+      0,
+      1
+    );
+    const rootCb = clamp(
+      sampleCleanColors[activePos * 3 + 2] * shadeJitter,
+      0,
+      1
+    );
+
+    const isGuide = emitted % guideStride === 0;
+    const strandIdRand = shortRng();
+    const clumpId =
+      lockId >= 0
+        ? ((lockId * 7 + 1) % 997) / 997
+        : ((candCellIdx[pick] * 13 + 3) % 997) / 997;
+
+    finalizeStrandGeometryAndAttributes(
+      outStrandIdx,
+      0,
+      isGuide,
+      strandIdRand,
+      clumpId,
+      0,
+      0,
+      config.curlFrequency,
+      false,
+      isAboveEarRoot,
+      pointsPerStrand,
+      rawPts,
+      lnx,
+      lny,
+      lnz,
+      null,
+      null,
+      null,
+      rootCr,
+      rootCg,
+      rootCb,
+      Math.min(0.28, tri.cavity * 0.6),
+      'rootOnly',
+      volume,
+      hitScratch,
+      cloudOut
+    );
+
+    emitted++;
+  }
+
+  return emitted;
+}
+
+/**
  * Stage 4: Volumetric 3D Stylized Macro-Lock & Flow-Field Strand Generator.
  *
  * Dedicates 100% of `scalpBudget` to Stylized Macro-Locks (with an integrated Curved Intra-Lock
- * Basal Cushion Sub-Layer for seamless scalp coverage) or Volumetric Flow streamlines, with strict
- * 3D bare mannequin skin and exposed ear pinna non-penetration.
+ * Basal Cushion Sub-Layer for seamless scalp coverage) or Volumetric Flow streamlines, plus an
+ * additive short scalp coverage under-layer (`< 2 cm`, `~6.5 mm` median) from the hair mask and styling flow.
  */
 export function traceStrandCloud(
   surface: AnalyzedSurface,
@@ -2735,9 +3401,15 @@ export function traceStrandCloud(
 ): TracedStrandCloud {
   const rng = createRng(config.seed);
   const resolvedMethod = resolveGenerationMethod(volume, config);
-  const requestedScalpCount = Math.max(10, Math.round(config.strandCount));
+  const safeRawCount = Number.isFinite(config.strandCount)
+    ? config.strandCount
+    : 6000;
+  const requestedScalpCount = clamp(Math.round(safeRawCount), 10, 200000);
 
-  const baseSegments = clamp(Math.round(config.segments), 8, 32);
+  const safeRawSegments = Number.isFinite(config.segments)
+    ? config.segments
+    : 18;
+  const baseSegments = clamp(Math.round(safeRawSegments), 8, 256);
   const minMacroSegments =
     volume.semantics.resolvedHairstyle === 'shortMedium' ? 20 : 26;
   const segments =
@@ -2793,8 +3465,20 @@ export function traceStrandCloud(
   }
 
   const scalpBudget = scalpWeightSum > 0 ? requestedScalpCount : 0;
+  const shortUnderlayerRatio = clamp(
+    config.scalpUnderlayerRatio ?? 0.3,
+    0,
+    0.55
+  );
+  const shortScalpBudget =
+    scalpBudget > 0 &&
+    shortUnderlayerRatio > 0.005 &&
+    !volume.semantics.isCustomRootPoints &&
+    volume.zoneTriangleCounts.excludedSkin > 0
+      ? Math.round(scalpBudget * clamp(shortUnderlayerRatio * 3.4, 0, 1.35))
+      : 0;
   const facialQuotas = computeFacialHairBudget(facialPosList, volume, config);
-  const strandCount = scalpBudget + facialQuotas.total;
+  const strandCount = scalpBudget + shortScalpBudget + facialQuotas.total;
 
   if (strandCount <= 0) {
     return {
@@ -3023,6 +3707,23 @@ export function traceStrandCloud(
           cloudOut
         );
       }
+    }
+
+    // 1c. Additive Short Scalp Coverage Under-Layer (`groupId = 0`, `< 2 cm`, `~6.5 mm` median, `~0.06 mm` caliber):
+    //     Fills dermal scalp coverage from the active hair mask & styled flow with smooth supra-auricular & occipital nape fades,
+    //     strictly excluding forehead, ears, and facial zones while keeping 100% of long-lock silhouette & PRNG invariance.
+    if (shortScalpBudget > 0) {
+      written += traceScalpShortCoverageLayer(
+        shortScalpBudget,
+        written,
+        pointsPerStrand,
+        surface,
+        volume,
+        config,
+        hitScratch,
+        strandWidthScales,
+        cloudOut
+      );
     }
   }
 

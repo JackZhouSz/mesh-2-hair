@@ -5,6 +5,7 @@ import {
   BookOpen,
   Crosshair,
   Download,
+  Eye,
   FileCode2,
   FileJson,
   Paintbrush,
@@ -17,6 +18,7 @@ import {
   Trash2,
   Undo2,
   Upload,
+  X,
   Zap,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -31,6 +33,7 @@ import {
   type GroomExportBoundsCm,
   type GroomExportFilter,
   type GroomExportTransform,
+  type GroomPhysicalExportMetrics,
   type HairGenerationMethod,
   type HairGeometryType,
   type HairStylePresetId,
@@ -44,6 +47,7 @@ import type {
   ExampleModelId,
   HairStats,
   SemanticBrushConfig,
+  TargetHeadSummary,
   WizardStepId,
 } from '../types';
 
@@ -59,7 +63,10 @@ interface PropertiesSidebarProps {
   exportTransform: GroomExportTransform;
   exportPreviewEnabled: boolean;
   exportPreviewShowGuides: boolean;
+  exportPreviewShowTargetHead: boolean;
   exportBoundsCm: GroomExportBoundsCm | null;
+  targetHeadSummary: TargetHeadSummary | null;
+  physicalExportMetrics: GroomPhysicalExportMetrics | null;
   activePreset: HairStylePresetId;
   activeExample: ExampleModelId | null;
   stats: HairStats | null;
@@ -87,11 +94,14 @@ interface PropertiesSidebarProps {
   onClearBrush: () => void;
   onLoadExample: (exampleId: ExampleModelId) => void;
   onUploadFile: (file: File) => void;
+  onUploadTargetHeadFile: (file: File) => void;
+  onClearTargetHead: () => void;
   onChangeExportSpace: (space: GroomCoordinateSpace) => void;
   onChangeExportFilter: (filter: GroomExportFilter) => void;
   onChangeExportTransform: (next: GroomExportTransform) => void;
   onToggleExportPreview: (enabled: boolean) => void;
   onToggleExportPreviewGuides: (showGuides: boolean) => void;
+  onToggleExportPreviewTargetHead: (showTargetHead: boolean) => void;
   onExportAlembic: () => void;
   onExportMetaHumanBundle: () => void;
   onExportBlenderOBJ: () => void;
@@ -210,6 +220,11 @@ export function PropertiesSidebar({
   selectedRootIndex,
   exportSpace,
   exportFilter,
+  exportPreviewEnabled,
+  exportPreviewShowGuides,
+  exportPreviewShowTargetHead,
+  targetHeadSummary,
+  physicalExportMetrics,
   activePreset,
   activeExample,
   stats,
@@ -237,8 +252,13 @@ export function PropertiesSidebar({
   onClearBrush,
   onLoadExample,
   onUploadFile,
+  onUploadTargetHeadFile,
+  onClearTargetHead,
   onChangeExportSpace,
   onChangeExportFilter,
+  onToggleExportPreview,
+  onToggleExportPreviewGuides,
+  onToggleExportPreviewTargetHead,
   onExportAlembic,
   onExportMetaHumanBundle,
   onExportBlenderOBJ,
@@ -253,6 +273,7 @@ export function PropertiesSidebar({
     'mustache' | 'stubble' | 'beard' | 'eyebrows'
   >('mustache');
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
+  const targetHeadFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stepItems: { id: WizardStepId; num: string; label: string }[] = [
     { id: 'model', ...t.sidebar.steps.model },
@@ -1378,7 +1399,7 @@ export function PropertiesSidebar({
                 label={t.sidebar.step3.strandCount}
                 value={config.trace.strandCount}
                 min={2000}
-                max={20000}
+                max={36000}
                 step={250}
                 format={(v) => formatNumber(v)}
                 onChange={(strandCount) =>
@@ -2667,6 +2688,184 @@ export function PropertiesSidebar({
                     {t.sidebar.step4.exportFilterEmptyHint}
                   </span>
                 )}
+              </div>
+
+              {/* Separate Lightweight MetaHuman Target Head (.GLB) Loader */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] text-[#9aa1ae]">
+                  {t.sidebar.step4.targetHeadLabel}
+                </span>
+
+                <input
+                  ref={targetHeadFileInputRef}
+                  type="file"
+                  accept=".glb,.gltf"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      onUploadTargetHeadFile(file);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => targetHeadFileInputRef.current?.click()}
+                    className="flex-1 py-1.5 px-2.5 rounded bg-[#232730] hover:bg-[#2d323d] disabled:opacity-40 text-[11px] font-medium text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {targetHeadSummary
+                        ? t.sidebar.step4.targetHeadReplaceBtn
+                        : t.sidebar.step4.targetHeadUploadBtn}
+                    </span>
+                  </button>
+
+                  {targetHeadSummary && (
+                    <button
+                      type="button"
+                      onClick={onClearTargetHead}
+                      className="py-1.5 px-2.5 rounded bg-[#1d2027] hover:bg-[#2a2f3a] text-[11px] font-medium text-[#c5cbd6] hover:text-white flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3 h-3 shrink-0" />
+                      {t.sidebar.step4.targetHeadClearBtn}
+                    </button>
+                  )}
+                </div>
+
+                {targetHeadSummary && (
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-[#9aa1ae]">
+                    <span className="text-[#e6e8ec] truncate max-w-[140px]">
+                      {targetHeadSummary.name}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{targetHeadSummary.detectedUnit}</span>
+                    {physicalExportMetrics?.hasTargetHeadFit && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {formatNumber(
+                            physicalExportMetrics.fittedTargetRoots
+                          )}
+                          /
+                          {formatNumber(
+                            physicalExportMetrics.totalTargetScalpRoots
+                          )}{' '}
+                          {t.sidebar.step4.targetHeadFittedSuffix}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Physical Export Preview & True Exported Fiber Metrics */}
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] text-[#9aa1ae]">
+                  {t.sidebar.step4.physicalPreviewLabel}
+                </span>
+
+                <div className="flex items-center gap-1 p-1 bg-[#111317] rounded-md">
+                  <button
+                    type="button"
+                    disabled={!canExportCurves}
+                    onClick={() =>
+                      onToggleExportPreview(!exportPreviewEnabled)
+                    }
+                    className={`flex-1 py-1 px-2 text-center text-[11px] font-medium rounded flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 ${
+                      exportPreviewEnabled
+                        ? 'bg-[#f58220] text-[#15171b] font-semibold'
+                        : 'text-[#8e96a4] hover:text-white'
+                    }`}
+                  >
+                    <Eye className="w-3 h-3 shrink-0" />
+                    <span>{t.sidebar.step4.physicalPreviewToggle}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!canExportCurves || !exportPreviewEnabled}
+                    onClick={() =>
+                      onToggleExportPreviewGuides(!exportPreviewShowGuides)
+                    }
+                    className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                      exportPreviewEnabled && exportPreviewShowGuides
+                        ? 'bg-[#2a2f3a] text-white'
+                        : 'text-[#8e96a4] hover:text-white'
+                    }`}
+                  >
+                    {t.sidebar.step4.physicalPreviewGuidesToggle}
+                  </button>
+
+                  {targetHeadSummary && (
+                    <button
+                      type="button"
+                      disabled={!canExportCurves || !exportPreviewEnabled}
+                      onClick={() =>
+                        onToggleExportPreviewTargetHead(
+                          !exportPreviewShowTargetHead
+                        )
+                      }
+                      className={`py-1 px-2 text-center text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+                        exportPreviewEnabled && exportPreviewShowTargetHead
+                          ? 'bg-[#2a2f3a] text-white'
+                          : 'text-[#8e96a4] hover:text-white'
+                      }`}
+                    >
+                      {t.sidebar.step4.targetHeadShowMeshLabel}
+                    </button>
+                  )}
+                </div>
+
+                {physicalExportMetrics &&
+                  physicalExportMetrics.visibleRenderCount > 0 && (
+                    <div className="flex flex-col gap-0.5 text-[11px] font-mono tabular-nums text-[#9aa1ae]">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span>
+                          {t.sidebar.step4.physicalVisibleLabel}:{' '}
+                          <span className="text-[#e6e8ec]">
+                            {formatNumber(
+                              physicalExportMetrics.visibleRenderCount
+                            )}
+                          </span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {formatNumber(physicalExportMetrics.longStrandCount)}{' '}
+                          {t.sidebar.step4.physicalLongSuffix}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {formatNumber(
+                            physicalExportMetrics.shortCoverageCount
+                          )}{' '}
+                          {t.sidebar.step4.physicalShortSuffix}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {formatNumber(
+                            physicalExportMetrics.separateGuideCount
+                          )}{' '}
+                          {t.sidebar.step4.exportGuidesCountSuffix}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span>
+                          {t.sidebar.step4.physicalRootDiameterLabel}:{' '}
+                          <span className="text-[#e6e8ec]">
+                            {physicalExportMetrics.minRootDiameterMm.toFixed(2)}
+                            –
+                            {physicalExportMetrics.maxRootDiameterMm.toFixed(2)}{' '}
+                            {t.sidebar.step3.mmSuffix}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
               </div>
 
               <button

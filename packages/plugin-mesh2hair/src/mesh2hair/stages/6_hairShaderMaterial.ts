@@ -21,7 +21,6 @@ import {
   mix,
   modelWorldMatrix,
   normalLocal,
-  normalize,
   positionLocal,
   pow,
   select,
@@ -128,6 +127,28 @@ export function createStylizedHairMaterial(
   const vMeta = varyingProperty('vec3', 'vHairMeta');
   const vColor = varyingProperty('vec3', 'vHairColor');
 
+  // WGSL evaluates both branches of `select(...)` eagerly; dividing by `sqrt(max(lenSq, 1e-12))`
+  // prevents `inverseSqrt(0.0)` / `0.0 / 0.0` NaN poisoning on every WebGPU & WebGL2 driver.
+  const safeNormalize3 = (vNode: TslVec3Input, fallbackNode: TslVec3Input) => {
+    const v = vec3(vNode);
+    const lenSq = dot(v, v);
+    return select(
+      lenSq.greaterThan(1e-8),
+      v.div(sqrt(max(lenSq, float(1e-12)))),
+      vec3(fallbackNode)
+    );
+  };
+
+  const safeNormalize4 = (vNode: TslVec4Like, fallbackNode: TslVec4Like) => {
+    const v = vec4(vNode);
+    const lenSq = dot(v, v);
+    return select(
+      lenSq.greaterThan(1e-10),
+      v.div(sqrt(max(lenSq, float(1e-12)))),
+      vec4(fallbackNode)
+    );
+  };
+
   const rotateByQuat = (vNode: TslVec3Input, q: TslVec4Like) => {
     const v = vec3(vNode);
     const qxyz = vec3(q.x, q.y, q.z);
@@ -207,13 +228,9 @@ export function createStylizedHairMaterial(
           w0
         ).mul(lenScale);
 
-        const rigidTan = normalize(localTan);
+        const rigidTan = safeNormalize3(localTan, vec3(0.0, -1.0, 0.0));
         const rawTan = rigidTan.mul(segSpan).add(dNext.sub(dPrev));
-        const deformedTan = select(
-          dot(rawTan, rawTan).greaterThan(1e-8),
-          normalize(rawTan),
-          rigidTan
-        );
+        const deformedTan = safeNormalize3(rawTan, rigidTan);
 
         // Minimal-arc parallel-transport quaternion rotation of fiber normal
         const r = dot(rigidTan, deformedTan).add(1.0);
@@ -229,8 +246,9 @@ export function createStylizedHairMaterial(
           cross(rigidTan, deformedTan)
         );
         const bendW = select(isOpposite, float(0.0), r);
-        const qBend = normalize(
-          vec4(bendAxis.x, bendAxis.y, bendAxis.z, bendW)
+        const qBend = safeNormalize4(
+          vec4(bendAxis.x, bendAxis.y, bendAxis.z, bendW),
+          vec4(0.0, 0.0, 0.0, 1.0)
         );
 
         const rotatedNorm = rotateByQuat(localNorm, qBend);
@@ -238,10 +256,9 @@ export function createStylizedHairMaterial(
           deformedTan.mul(dot(rotatedNorm, deformedTan))
         );
         localNorm.assign(
-          select(
-            dot(orthoNorm, orthoNorm).greaterThan(1e-5),
-            normalize(orthoNorm),
-            rotatedNorm
+          safeNormalize3(
+            orthoNorm,
+            safeNormalize3(rotatedNorm, vec3(0.0, 0.0, 1.0))
           )
         );
         localTan.assign(deformedTan);
@@ -249,12 +266,23 @@ export function createStylizedHairMaterial(
     });
 
     vFiberNormal.assign(
-      normalize(modelWorldMatrix.mul(vec4(localNorm, 0.0)).xyz)
+      safeNormalize3(
+        modelWorldMatrix.mul(vec4(localNorm, 0.0)).xyz,
+        vec3(0.0, 0.0, 1.0)
+      )
     );
     vProxyNormal.assign(
-      normalize(modelWorldMatrix.mul(vec4(localProxyNorm, 0.0)).xyz)
+      safeNormalize3(
+        modelWorldMatrix.mul(vec4(localProxyNorm, 0.0)).xyz,
+        vec3(0.0, 1.0, 0.0)
+      )
     );
-    vTangent.assign(normalize(modelWorldMatrix.mul(vec4(localTan, 0.0)).xyz));
+    vTangent.assign(
+      safeNormalize3(
+        modelWorldMatrix.mul(vec4(localTan, 0.0)).xyz,
+        vec3(0.0, -1.0, 0.0)
+      )
+    );
     vWorldPos.assign(modelWorldMatrix.mul(vec4(localPos, 1.0)).xyz);
     vMeta.assign(aStrandMeta);
     vColor.assign(aColor);
@@ -337,26 +365,41 @@ export function createStylizedHairMaterial(
       Discard();
     });
 
-    const baseFiberNorm = normalize(vFiberNormal);
+    const baseFiberNorm = safeNormalize3(vFiberNormal, vec3(0.0, 0.0, 1.0));
     const facingFiberNorm = select(
       frontFacing,
       baseFiberNorm,
       baseFiberNorm.negate()
     );
-    const pNorm = normalize(vProxyNormal);
+    const pNorm = safeNormalize3(vProxyNormal, facingFiberNorm);
 
     // Micro-groove normal perturbation across ribbon/bristle width
     const groove = sin(u.mul(freq1).add(strandRand).mul(6.28318))
       .mul(0.24)
       .mul(uFiberDetail);
-    const T = normalize(vTangent);
-    const B = normalize(cross(T, facingFiberNorm));
-    const fNorm = normalize(facingFiberNorm.add(B.mul(groove)));
+    const T = safeNormalize3(vTangent, vec3(0.0, -1.0, 0.0));
+    const fallbackB = safeNormalize3(
+      select(
+        abs(T.y).lessThan(0.9),
+        vec3(T.z.negate(), 0.0, T.x),
+        vec3(T.y, T.x.negate(), 0.0)
+      ),
+      vec3(1.0, 0.0, 0.0)
+    );
+    const B = safeNormalize3(cross(T, facingFiberNorm), fallbackB);
+    const fNorm = safeNormalize3(
+      facingFiberNorm.add(B.mul(groove)),
+      facingFiberNorm
+    );
 
     // Style-Lock Normal Transfer: blend fiber normal with smooth sculpted proxy normal
-    const N = normalize(mix(fNorm, pNorm, uNormalTransfer));
-    const V = normalize(cameraPosition.sub(vWorldPos));
-    const L = normalize(uKeyLightDir);
+    // (safeNormalize3 prevents NaN on back-facing ribbons when `fNorm ≈ -pNorm` and `uNormalTransfer ≈ 0.5`)
+    const N = safeNormalize3(mix(fNorm, pNorm, uNormalTransfer), fNorm);
+    const V = safeNormalize3(
+      cameraPosition.sub(vWorldPos),
+      vec3(0.0, 0.0, 1.0)
+    );
+    const L = safeNormalize3(uKeyLightDir, vec3(0.0, 1.0, 0.0));
 
     // Inherited 3D texture pigment + GPU chroma-spill guard + saturation + per-strand value variation
     const baseVertCol = max(vec3(0.005), vColor);
@@ -420,12 +463,17 @@ export function createStylizedHairMaterial(
       .sub(0.5)
       .mul(0.18)
       .add(microWave.sub(0.5).mul(0.08).mul(uFiberDetail));
-    const tPrimary = normalize(T.add(N.mul(float(-0.14).add(shiftJitter))));
-    const tSecondary = normalize(
-      T.add(N.mul(float(0.22).sub(shiftJitter.mul(1.2))))
+    const tPrimary = safeNormalize3(
+      T.add(N.mul(float(-0.14).add(shiftJitter))),
+      T
+    );
+    const tSecondary = safeNormalize3(
+      T.add(N.mul(float(0.22).sub(shiftJitter.mul(1.2)))),
+      T
     );
 
-    const H = normalize(L.add(V));
+    // Safe half-vector prevents `normalize(vec3(0))` NaN when viewing backlit hair (`L ≈ -V`)
+    const H = safeNormalize3(L.add(V), T);
     const strandSpecular = (
       shiftedT: TslVec3Input,
       exponent: TslFloatInput
@@ -529,10 +577,16 @@ export function updateHairShaderUniforms(
   u.uStrandVariation.value = config.strandVariation;
   u.uSaturation.value = config.colorSaturation;
   u.uFiberDetail.value = config.fiberMicroDetail;
-  if (typeof chromaDespill === 'number') {
+  if (typeof chromaDespill === 'number' && Number.isFinite(chromaDespill)) {
     u.uChromaDespill.value = THREE.MathUtils.clamp(chromaDespill, 0, 1);
   }
-  if (sunDirection) {
+  if (
+    sunDirection &&
+    Number.isFinite(sunDirection.x) &&
+    Number.isFinite(sunDirection.y) &&
+    Number.isFinite(sunDirection.z) &&
+    sunDirection.lengthSq() > 1e-8
+  ) {
     u.uKeyLightDir.value.copy(sunDirection).normalize();
   }
 }

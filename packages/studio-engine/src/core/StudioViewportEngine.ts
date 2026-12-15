@@ -144,6 +144,7 @@ export class StudioViewportEngine {
   private renderBusy = false;
   private renderDirty = false;
   private disposed = false;
+  private loadGeneration = 0;
   private lastTickTime = performance.now();
   private lastBasisEmit = 0;
 
@@ -648,6 +649,8 @@ export class StudioViewportEngine {
   };
 
   public async loadModelFromUrl(url: string, labelName: string): Promise<void> {
+    if (this.disposed) return;
+    const reqId = ++this.loadGeneration;
     this.callbacks.onLoadingChange?.(true, null);
     try {
       const gltf = await new Promise<{ scene: THREE.Group }>(
@@ -655,9 +658,13 @@ export class StudioViewportEngine {
           this.gltfLoader.load(url, resolve, undefined, reject);
         }
       );
-      await this.ingestObject3D(gltf.scene, labelName);
-      this.callbacks.onLoadingChange?.(false, null);
+      if (this.disposed || reqId !== this.loadGeneration) return;
+      const ingested = await this.ingestLoadedScene(gltf.scene, labelName, reqId);
+      if (ingested && !this.disposed && reqId === this.loadGeneration) {
+        this.callbacks.onLoadingChange?.(false, null);
+      }
     } catch (err) {
+      if (this.disposed || reqId !== this.loadGeneration) return;
       const msg =
         err instanceof Error ? err.message : 'Failed to load GLB model';
       this.callbacks.onLoadingChange?.(false, msg);
@@ -665,17 +672,24 @@ export class StudioViewportEngine {
   }
 
   public async loadModelFromFile(file: File): Promise<void> {
+    if (this.disposed) return;
+    const reqId = ++this.loadGeneration;
     this.callbacks.onLoadingChange?.(true, null);
     try {
       const buffer = await file.arrayBuffer();
+      if (this.disposed || reqId !== this.loadGeneration) return;
       const gltf = await new Promise<{ scene: THREE.Group }>(
         (resolve, reject) => {
           this.gltfLoader.parse(buffer, '', resolve, reject);
         }
       );
-      await this.ingestObject3D(gltf.scene, file.name);
-      this.callbacks.onLoadingChange?.(false, null);
+      if (this.disposed || reqId !== this.loadGeneration) return;
+      const ingested = await this.ingestLoadedScene(gltf.scene, file.name, reqId);
+      if (ingested && !this.disposed && reqId === this.loadGeneration) {
+        this.callbacks.onLoadingChange?.(false, null);
+      }
     } catch (err) {
+      if (this.disposed || reqId !== this.loadGeneration) return;
       const msg =
         err instanceof Error ? err.message : 'Failed to read GLB file';
       this.callbacks.onLoadingChange?.(false, msg);
@@ -686,13 +700,27 @@ export class StudioViewportEngine {
     rawScene: THREE.Object3D,
     name: string
   ): Promise<void> {
-    await new Promise((r) => window.setTimeout(r, 16));
+    if (this.disposed) return;
+    const reqId = ++this.loadGeneration;
+    await this.ingestLoadedScene(rawScene, name, reqId);
+  }
+
+  private async ingestLoadedScene(
+    rawScene: THREE.Object3D,
+    name: string,
+    reqId: number
+  ): Promise<boolean> {
+    if (this.disposed || reqId !== this.loadGeneration) return false;
+    await new Promise((r) => globalThis.setTimeout(r, 16));
+    if (this.disposed || reqId !== this.loadGeneration) return false;
+
     this.resetModelTransform(false);
     this.clearDefaultFallbackGroup();
 
     if (this.plugins.length > 0) {
       for (const p of this.plugins) {
         await p.instance.onModelLoaded?.(rawScene, name);
+        if (this.disposed || reqId !== this.loadGeneration) return false;
       }
     } else {
       // Zero-plugin standalone workspace fallback: normalize asset to 1.8m studio height
@@ -720,6 +748,7 @@ export class StudioViewportEngine {
 
     this.callbacks.onModelIngested?.(name);
     this.frameModel();
+    return true;
   }
 
   private clearDefaultFallbackGroup(): void {

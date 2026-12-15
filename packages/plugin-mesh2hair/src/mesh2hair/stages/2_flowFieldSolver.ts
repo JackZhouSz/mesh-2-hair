@@ -18,7 +18,15 @@ function sampleUVStreakTangent(
   out.du = 0;
   out.dv = 0;
   out.confidence = 0;
-  if (!sampler) return;
+  if (
+    !sampler ||
+    sampler.width < 5 ||
+    sampler.height < 5 ||
+    !Number.isFinite(u) ||
+    !Number.isFinite(v)
+  ) {
+    return;
+  }
 
   const uu = ((u % 1) + 1) % 1;
   const vvRaw = ((v % 1) + 1) % 1;

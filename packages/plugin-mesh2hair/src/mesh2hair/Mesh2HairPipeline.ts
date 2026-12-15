@@ -3,8 +3,16 @@ import { createDefaultPipelineConfig } from './presets';
 import {
   collectRenderAndGuideStrands,
   computeGroomExportBoundsInUE5Cm,
+  computeGroomPhysicalExportMetrics,
   serializeStrandCloudToAlembicBlob,
 } from './alembicExporter';
+import {
+  buildPhysicalExportPreviewGuidesGeometry,
+  buildPhysicalExportPreviewHairGeometry,
+  buildUnifiedGroomExportPayload,
+  type GroomPhysicalExportMetrics,
+  type UnifiedGroomExportPayload,
+} from './groomExportContract';
 import {
   type SerializedHairCurveDocument,
   buildBlenderMetaHumanPythonScript,
@@ -24,6 +32,10 @@ import {
   captureStrandSculptSnapshot,
   restoreStrandSculptSnapshot,
 } from './groom/StrandSculptEngine';
+import {
+  extractTargetHeadSurface,
+  type TargetHeadSurface,
+} from './targetFitting';
 import type {
   AnalyzedSurface,
   GeometryBuildConfig,
@@ -127,6 +139,7 @@ export class Mesh2HairPipeline {
   private strands: TracedStrandCloud | null = null;
   private untouchedSculptSnapshot: StrandSculptSnapshot | null = null;
   private mannequinGeometry: THREE.BufferGeometry | null = null;
+  private targetHead: TargetHeadSurface | null = null;
 
   private lastSegKey = '';
   private lastTraceKey = '';
@@ -186,6 +199,83 @@ export class Mesh2HairPipeline {
     const target = snapshot ?? this.untouchedSculptSnapshot;
     if (!target) return false;
     return restoreStrandSculptSnapshot(this.strands, target);
+  }
+
+  /**
+   * Attaches or clears a lightweight MetaHuman / custom Target Head `.GLB` (`Object3D`)
+   * in its untouched native coordinates (zero re-centering or re-normalization) for scalp root
+   * snapping, `FLOAT2` `groom_root_uv` interpolation, preview, and unified `.ABC` / Blender Bundle export.
+   */
+  public setTargetHead(
+    rawRoot: THREE.Object3D | null,
+    name = 'target-head.glb'
+  ): TargetHeadSurface | null {
+    if (!rawRoot) {
+      this.targetHead = null;
+      return null;
+    }
+    this.targetHead = extractTargetHeadSurface(rawRoot, name);
+    return this.targetHead;
+  }
+
+  public getTargetHead(): TargetHeadSurface | null {
+    return this.targetHead;
+  }
+
+  public buildUnifiedExportPayload(
+    geoConfig: GeometryBuildConfig,
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): UnifiedGroomExportPayload | null {
+    if (!this.strands) return null;
+    return buildUnifiedGroomExportPayload(this.strands, {
+      volume: this.volume,
+      targetHead: this.targetHead,
+      allowedGroups,
+      exportTransform,
+      baseStrandWidth: geoConfig.strandWidth,
+      facialStrandWidth: geoConfig.facialStrandWidth,
+      tipTaperPower: geoConfig.tipTaperPower ?? 0.68,
+    });
+  }
+
+  public buildPhysicalExportPreviewGeometries(
+    geoConfig: GeometryBuildConfig,
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): {
+    hairGeometry: THREE.BufferGeometry;
+    guidesGeometry: THREE.BufferGeometry;
+    payload: UnifiedGroomExportPayload;
+  } | null {
+    const payload = this.buildUnifiedExportPayload(
+      geoConfig,
+      allowedGroups,
+      exportTransform
+    );
+    if (!payload) return null;
+    return {
+      hairGeometry: buildPhysicalExportPreviewHairGeometry(payload),
+      guidesGeometry: buildPhysicalExportPreviewGuidesGeometry(payload),
+      payload,
+    };
+  }
+
+  public getPhysicalExportMetrics(
+    geoConfig: GeometryBuildConfig,
+    allowedGroups?: GroomExportFilter | readonly number[] | null,
+    exportTransform?: Partial<GroomExportTransform> | null
+  ): GroomPhysicalExportMetrics | null {
+    if (!this.strands) return null;
+    return computeGroomPhysicalExportMetrics(this.strands, {
+      volume: this.volume,
+      targetHead: this.targetHead,
+      allowedGroups,
+      exportTransform,
+      baseStrandWidth: geoConfig.strandWidth,
+      facialStrandWidth: geoConfig.facialStrandWidth,
+      tipTaperPower: geoConfig.tipTaperPower ?? 0.68,
+    });
   }
 
   public buildCleanExportGeometry(
@@ -269,7 +359,8 @@ export class Mesh2HairPipeline {
       this.strands,
       this.volume,
       allowedGroups,
-      exportTransform
+      exportTransform,
+      this.targetHead
     );
   }
 
@@ -536,9 +627,11 @@ export class Mesh2HairPipeline {
   public exportCurvesJSON(
     maxStrands = 100000,
     coordinateSpace: GroomCoordinateSpace = 'blenderZUpMeters',
-    baseStrandWidth = 0.008,
+    baseStrandWidth = 0.0165,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    facialStrandWidth?: number,
+    tipTaperPower = 0.68
   ): SerializedHairCurveDocument {
     if (!this.strands) {
       throw new Error(
@@ -553,7 +646,12 @@ export class Mesh2HairPipeline {
       coordinateSpace,
       baseStrandWidth,
       allowedGroups,
-      exportTransform
+      exportTransform,
+      {
+        targetHead: this.targetHead,
+        facialStrandWidth,
+        tipTaperPower,
+      }
     );
   }
 
@@ -577,7 +675,8 @@ export class Mesh2HairPipeline {
       coordinateSpace,
       this.surface?.name ?? 'model',
       allowedGroups,
-      exportTransform
+      exportTransform,
+      this.targetHead
     );
   }
 
@@ -613,7 +712,8 @@ export class Mesh2HairPipeline {
     baseStrandWidth = 0.0165,
     tipTaperPower = 0.68,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
-    exportTransform?: Partial<GroomExportTransform> | null
+    exportTransform?: Partial<GroomExportTransform> | null,
+    facialStrandWidth?: number
   ): Blob {
     if (!this.strands) {
       throw new Error(
@@ -623,8 +723,10 @@ export class Mesh2HairPipeline {
     return serializeStrandCloudToAlembicBlob(this.strands, {
       coordinateSpace,
       volume: this.volume,
+      targetHead: this.targetHead,
       sourceName: this.surface?.name ?? 'model',
       baseStrandWidth,
+      facialStrandWidth,
       tipTaperPower,
       allowedGroups,
       exportTransform,
@@ -643,6 +745,7 @@ export class Mesh2HairPipeline {
     this.surface = null;
     this.volume = null;
     this.strands = null;
+    this.targetHead = null;
     this.lastSegKey = '';
     this.lastTraceKey = '';
   }

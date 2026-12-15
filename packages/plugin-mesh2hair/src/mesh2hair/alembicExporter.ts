@@ -1,11 +1,15 @@
 import {
-  DEFAULT_GROOM_NECK_ELEVATION_CM,
-  createCoordinateTransformer,
+  type GroomPhysicalExportMetrics,
+  type UnifiedGroomCurveSet,
+  buildUnifiedGroomExportPayload,
+  readCurveSetPointForSpace,
+  selectUnifiedRenderAndGuideIndices,
+} from './groomExportContract';
+import {
   isIdentityGroomExportTransform,
-  resolveExportAllowedGroupIds,
   sanitizeGroomExportTransform,
 } from './serializers';
-import { getGroomGroupWidthScale } from './stages/5_geometryBuilder';
+import type { TargetHeadSurface } from './targetFitting';
 import type {
   GroomCoordinateSpace,
   GroomExportBoundsCm,
@@ -21,11 +25,11 @@ import type {
  * Implements Epic Games' Alembic Hair Groom Specification v1.5 (`groom_version_major = 1`,
  * `groom_version_minor = 5`) directly in the browser with zero external dependencies:
  * - `/Groom` (`AbcGeom_Xform_v3`)
- *   - `/Groom/Guides` (`AbcGeom_Curve_v2`, `groom_guide = 1`)
- *   - `/Groom/RenderStrands` (`AbcGeom_Curve_v2`, `groom_guide = 0`)
+ *   - `/Groom/Guides` (`AbcGeom_Curve_v2`, `groom_guide = 1`, separate simulation guide copies)
+ *   - `/Groom/RenderStrands` (`AbcGeom_Curve_v2`, `groom_guide = 0`, 100% of visible filtered curves)
  *
- * Guarantees every active semantic `groom_group_id` (`0..4`: `head_hair`, `mustache`, `beard`,
- * `stubble`, `eyebrows`) has valid simulation guides and globally unique `groom_id` indices.
+ * Consumes the shared `buildUnifiedGroomExportPayload` contract identically with Blender Bundle (`.JSON` + `.PY`)
+ * and Live 3D Physical Export Preview.
  */
 
 const DATA_BIT = 1n << 63n;
@@ -43,6 +47,7 @@ const CURVE_SCHEMA = 'schema=AbcGeom_Curve_v2;schemaBaseType=AbcGeom_GeomBase_v1
 const XFORM_SCHEMA = 'schema=AbcGeom_Xform_v3';
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 class ByteSink {
   private chunks: Uint8Array[] = [];
@@ -54,7 +59,6 @@ class ByteSink {
 
   public write(bytes: Uint8Array): void {
     if (bytes.byteLength === 0) return;
-    // Copy view slice when needed so pooled/shared buffers never mutate written chunks
     const owned =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
         ? bytes
@@ -120,9 +124,6 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/**
- * Deterministic 128-bit content key for Ogawa sample & property deduplication tags.
- */
 function computeContentKey(blocks: Uint8Array[]): Uint8Array {
   let h1 = 0x6c62272e07bb0142n;
   let h2 = 0x62b821756295c58dn;
@@ -347,116 +348,51 @@ interface AlembicCurveSetPayload {
   rgb: Float32Array;
 }
 
-function buildCurveSetPayload(
-  cloud: TracedStrandCloud,
-  strandIndices: number[],
-  isGuideSet: boolean,
-  startCurveId: number,
-  coordinateSpace: GroomCoordinateSpace,
-  volume: SegmentedHairVolume | null | undefined,
-  baseStrandWidth: number,
-  tipTaperPower: number,
-  exportTransform?: Partial<GroomExportTransform> | null
+function adaptUnifiedCurveSetForAlembic(
+  set: UnifiedGroomCurveSet,
+  coordinateSpace: GroomCoordinateSpace
 ): AlembicCurveSetPayload {
-  const nCurves = strandIndices.length;
-  const P = cloud.pointsPerStrand;
-  const nVerts = nCurves * P;
-
-  const cv = new Int32Array(nCurves);
-  const groups = new Int32Array(nCurves);
-  const ids = new Int32Array(nCurves);
-  const guideFlags = new Int32Array(nCurves);
-  const uv = new Float32Array(nCurves * 2);
-
-  const xyz = new Float32Array(nVerts * 3);
-  const width = new Float32Array(nVerts);
-  const rgb = new Float32Array(nVerts * 3);
-
-  const xf = createCoordinateTransformer(
-    coordinateSpace,
-    volume,
-    exportTransform
-  );
-  const guideFlagVal = isGuideSet ? 1 : 0;
-
-  for (let c = 0; c < nCurves; c++) {
-    const s = strandIndices[c];
-    const gid = Math.min(4, Math.max(0, cloud.strandGroupIds[s] ?? 0));
-    const strandWidthMult = cloud.strandWidthScales?.[s] ?? 1.0;
-
-    cv[c] = P;
-    groups[c] = gid;
-    ids[c] = startCurveId + c;
-    guideFlags[c] = guideFlagVal;
-
-    const sBase = s * P * 3;
-    const [rootU, rootV] = xf.computeSphericalRootUV(
-      cloud.positions[sBase],
-      cloud.positions[sBase + 1],
-      cloud.positions[sBase + 2]
-    );
-    uv[c * 2] = rootU;
-    uv[c * 2 + 1] = rootV;
-
-    // Physical fiber root diameter in target units (meters or centimeters)
-    const groupBaseWidth = gid === 0 ? baseStrandWidth : 0.0042;
-    const rootPhysicalWidth = Math.max(
-      coordinateSpace === 'ue5MetaHumanCentimeters' ? 0.009 : 0.00009,
-      groupBaseWidth *
-        0.08 *
-        strandWidthMult *
-        getGroomGroupWidthScale(gid) *
-        xf.lengthScale
-    );
-
-    const vtxBase = c * P;
-    for (let p = 0; p < P; p++) {
-      const srcIdx = sBase + p * 3;
-      const rx = cloud.positions[srcIdx];
-      const ry = cloud.positions[srcIdx + 1];
-      const rz = cloud.positions[srcIdx + 2];
-
-      let outX: number;
-      let outY: number;
-      let outZ: number;
-
-      if (coordinateSpace === 'ue5MetaHumanCentimeters') {
-        // Convert Blender Z-up cm (+X right, -Y forward, +Z up) -> Native UE5 Groom (+X forward, +Y right, +Z up)
-        // so dragging .abc into UE5 Groom Importer works with identity Rotation (0,0,0) & Scale (1,1,1)
-        const [bx, by, bz] = xf.transformPoint(rx, ry, rz);
-        outX = -by;
-        outY = -bx;
-        outZ = bz;
-      } else if (coordinateSpace === 'blenderZUpMeters') {
-        // Blender's built-in C++ Alembic importer converts Y-up Alembic -> Z-up Blender via (x, -z, y),
-        // so writing (bx, bz, -by) lands directly upright at (bx, by, bz) in Blender 4.x/5.x with default settings!
-        const [bx, by, bz] = xf.transformPoint(rx, ry, rz);
-        outX = bx;
-        outY = bz;
-        outZ = -by;
-      } else {
-        const [tx, ty, tz] = xf.transformPoint(rx, ry, rz);
-        outX = tx;
-        outY = ty;
-        outZ = tz;
-      }
-
-      const dstVtx = vtxBase + p;
-      xyz[dstVtx * 3] = outX;
-      xyz[dstVtx * 3 + 1] = outY;
-      xyz[dstVtx * 3 + 2] = outZ;
-
-      const t = P > 1 ? p / (P - 1) : 0;
-      const taper = Math.max(0.1, Math.pow(1 - t, tipTaperPower));
-      width[dstVtx] = rootPhysicalWidth * taper;
-
-      rgb[dstVtx * 3] = Math.max(0, Math.min(1, cloud.colors[srcIdx]));
-      rgb[dstVtx * 3 + 1] = Math.max(0, Math.min(1, cloud.colors[srcIdx + 1]));
-      rgb[dstVtx * 3 + 2] = Math.max(0, Math.min(1, cloud.colors[srcIdx + 2]));
-    }
+  if (coordinateSpace === 'ue5MetaHumanCentimeters') {
+    return {
+      cv: set.cv,
+      xyz: set.ue5PositionsCm,
+      groups: set.groups,
+      ids: set.ids,
+      guideFlags: set.guideFlags,
+      uv: set.uv,
+      width: set.widthCm,
+      rgb: set.rgb,
+    };
   }
 
-  return { cv, xyz, groups, ids, guideFlags, uv, width, rgb };
+  const nVerts = set.curveCount * set.pointsPerStrand;
+  const xyz = new Float32Array(nVerts * 3);
+  const width = new Float32Array(nVerts);
+  const isBlenderMeters = coordinateSpace === 'blenderZUpMeters';
+
+  for (let v = 0; v < nVerts; v++) {
+    const [px, py, pz] = readCurveSetPointForSpace(
+      set,
+      v,
+      coordinateSpace,
+      true
+    );
+    xyz[v * 3] = px;
+    xyz[v * 3 + 1] = py;
+    xyz[v * 3 + 2] = pz;
+    width[v] = isBlenderMeters ? set.widthCm[v] * 0.01 : set.previewWidth[v];
+  }
+
+  return {
+    cv: set.cv,
+    xyz,
+    groups: set.groups,
+    ids: set.ids,
+    guideFlags: set.guideFlags,
+    uv: set.uv,
+    width,
+    rgb: set.rgb,
+  };
 }
 
 function writeAlembicCurveObject(
@@ -539,7 +475,6 @@ function writeAlembicCurveObject(
         'geoScope=vtx;interpretation=point'
       ),
       w.leaf('nVertices', POD_INT32, 1, asBytes(data.cv), true),
-      // kLinear (1), kNonPeriodic (0), kNoBasis (0), pad (0)
       w.leaf('curveBasisAndType', POD_UINT8, 4, new Uint8Array([1, 0, 0, 0])),
       standardWidthAlias,
       arbGeomParams,
@@ -555,8 +490,7 @@ function writeAlembicCurveObject(
 }
 
 /**
- * Selects active render strands and ensures every non-empty `groom_group_id` (`0..4`)
- * has a well-distributed set of simulation guide curves (`groom_guide = 1`) for UE5 Chaos Groom.
+ * Selects active render strands (`groom_guide = 0`) and separate simulation guide copies (`groom_guide = 1`).
  */
 export function collectRenderAndGuideStrands(
   cloud: TracedStrandCloud,
@@ -565,67 +499,7 @@ export function collectRenderAndGuideStrands(
   renderIndices: number[];
   guideIndices: number[];
 } {
-  const activeMask = cloud.strandActive;
-  const byGroup: number[][] = [[], [], [], [], []];
-  const flaggedGuidesByGroup: number[][] = [[], [], [], [], []];
-  const renderIndices: number[] = [];
-
-  for (let s = 0; s < cloud.strandCount; s++) {
-    if (activeMask && activeMask[s] === 0) continue;
-    const gid = Math.min(4, Math.max(0, cloud.strandGroupIds[s] ?? 0));
-    if (allowedSet && !allowedSet.has(gid)) continue;
-    renderIndices.push(s);
-    byGroup[gid].push(s);
-    if (cloud.strandGuideFlags[s]) {
-      flaggedGuidesByGroup[gid].push(s);
-    }
-  }
-
-  const guideIndices: number[] = [];
-  for (let gid = 0; gid < 5; gid++) {
-    const groupAll = byGroup[gid];
-    if (groupAll.length === 0) continue;
-
-    const flagged = flaggedGuidesByGroup[gid];
-    // Target ~6–10% guides per group (at least min(groupAll.length, 4), capped cleanly for UE5 Chaos performance)
-    const minGuidesNeeded = Math.min(
-      groupAll.length,
-      Math.max(4, Math.round(groupAll.length * 0.04))
-    );
-    const maxGuidesForGroup = gid === 0 ? 640 : 160;
-
-    if (flagged.length >= minGuidesNeeded) {
-      if (flagged.length <= maxGuidesForGroup) {
-        for (let i = 0; i < flagged.length; i++) {
-          guideIndices.push(flagged[i]);
-        }
-      } else {
-        const stride = flagged.length / maxGuidesForGroup;
-        for (let i = 0; i < maxGuidesForGroup; i++) {
-          guideIndices.push(
-            flagged[Math.min(flagged.length - 1, Math.floor(i * stride))]
-          );
-        }
-      }
-    } else {
-      const targetCount = Math.min(
-        maxGuidesForGroup,
-        Math.max(minGuidesNeeded, Math.round(groupAll.length * 0.07))
-      );
-      const picked = new Set<number>(flagged);
-      const stride = groupAll.length / Math.max(1, targetCount);
-      for (let i = 0; i < targetCount && picked.size < targetCount; i++) {
-        picked.add(
-          groupAll[Math.min(groupAll.length - 1, Math.floor(i * stride))]
-        );
-      }
-      for (const idx of picked) {
-        guideIndices.push(idx);
-      }
-    }
-  }
-
-  return { renderIndices, guideIndices };
+  return selectUnifiedRenderAndGuideIndices(cloud, allowedSet);
 }
 
 /**
@@ -636,76 +510,48 @@ export function computeGroomExportBoundsInUE5Cm(
   cloud: TracedStrandCloud,
   volume?: SegmentedHairVolume | null,
   allowedGroups?: GroomExportFilter | readonly number[] | null,
-  exportTransform?: Partial<GroomExportTransform> | null
+  exportTransform?: Partial<GroomExportTransform> | null,
+  targetHead?: TargetHeadSurface | null
 ): GroomExportBoundsCm | null {
-  const allowedSet = resolveExportAllowedGroupIds(allowedGroups);
-  const { renderIndices, guideIndices } = collectRenderAndGuideStrands(
-    cloud,
-    allowedSet
-  );
-  if (renderIndices.length === 0) {
+  try {
+    const payload = buildUnifiedGroomExportPayload(cloud, {
+      volume,
+      targetHead,
+      allowedGroups,
+      exportTransform,
+    });
+    return payload.boundsUE5Cm;
+  } catch {
     return null;
   }
+}
 
-  const cleanTransform = sanitizeGroomExportTransform(exportTransform);
-  const xf = createCoordinateTransformer(
-    'ue5MetaHumanCentimeters',
-    volume,
-    cleanTransform
-  );
-  const P = cloud.pointsPerStrand;
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-
-  for (let i = 0; i < renderIndices.length; i++) {
-    const s = renderIndices[i];
-    const sBase = s * P * 3;
-    for (let p = 0; p < P; p++) {
-      const idx = sBase + p * 3;
-      const [ux, uy, uz] = xf.transformPointToUE5Cm(
-        cloud.positions[idx],
-        cloud.positions[idx + 1],
-        cloud.positions[idx + 2]
-      );
-      if (ux < minX) minX = ux;
-      if (ux > maxX) maxX = ux;
-      if (uy < minY) minY = uy;
-      if (uy > maxY) maxY = uy;
-      if (uz < minZ) minZ = uz;
-      if (uz > maxZ) maxZ = uz;
-    }
-  }
-
-  if (!Number.isFinite(minX)) {
+export function computeGroomPhysicalExportMetrics(
+  cloud: TracedStrandCloud,
+  options: {
+    volume?: SegmentedHairVolume | null;
+    targetHead?: TargetHeadSurface | null;
+    allowedGroups?: GroomExportFilter | readonly number[] | null;
+    exportTransform?: Partial<GroomExportTransform> | null;
+    baseStrandWidth?: number;
+    facialStrandWidth?: number;
+    tipTaperPower?: number;
+  } = {}
+): GroomPhysicalExportMetrics | null {
+  try {
+    return buildUnifiedGroomExportPayload(cloud, options).metrics;
+  } catch {
     return null;
   }
-
-  return {
-    minX: Math.round(minX * 100) / 100,
-    maxX: Math.round(maxX * 100) / 100,
-    minY: Math.round(minY * 100) / 100,
-    maxY: Math.round(maxY * 100) / 100,
-    minZ: Math.round(minZ * 100) / 100,
-    maxZ: Math.round(maxZ * 100) / 100,
-    pivotZCm:
-      Math.round(
-        (DEFAULT_GROOM_NECK_ELEVATION_CM + cleanTransform.offsetZCm) * 100
-      ) / 100,
-    curveCount: renderIndices.length,
-    guideCount: guideIndices.length,
-  };
 }
 
 export interface AlembicExportOptions {
   coordinateSpace?: GroomCoordinateSpace;
   volume?: SegmentedHairVolume | null;
+  targetHead?: TargetHeadSurface | null;
   sourceName?: string;
   baseStrandWidth?: number;
+  facialStrandWidth?: number;
   tipTaperPower?: number;
   guidesOnly?: boolean;
   /** Independent export group filter (e.g. 'scalpOnly' -> group 0 only, excluding mustache & beard) */
@@ -732,49 +578,35 @@ export function serializeStrandCloudToAlembicBytes(
 ): Uint8Array {
   const coordinateSpace = options.coordinateSpace ?? 'ue5MetaHumanCentimeters';
   const baseStrandWidth = options.baseStrandWidth ?? 0.0165;
+  const facialStrandWidth = options.facialStrandWidth ?? 0.0042;
   const tipTaperPower = options.tipTaperPower ?? 0.68;
   const guidesOnly = options.guidesOnly ?? false;
   const sourceName = options.sourceName ?? 'Mesh2Hair';
-  const allowedSet = resolveExportAllowedGroupIds(options.allowedGroups);
   const cleanTransform = sanitizeGroomExportTransform(options.exportTransform);
 
-  const { renderIndices, guideIndices } = collectRenderAndGuideStrands(
-    cloud,
-    allowedSet
-  );
-  if (renderIndices.length === 0) {
-    throw new Error(
-      'No active hair strands match the selected export group filter for Alembic (.abc).'
-    );
-  }
+  const unified = buildUnifiedGroomExportPayload(cloud, {
+    volume: options.volume,
+    targetHead: options.targetHead,
+    allowedGroups: options.allowedGroups,
+    exportTransform: cleanTransform,
+    baseStrandWidth,
+    facialStrandWidth,
+    tipTaperPower,
+  });
 
   const w = new OgawaArchiveWriter();
   const children: OgawaObjectNode[] = [];
 
-  const guidesPayload = buildCurveSetPayload(
-    cloud,
-    guideIndices,
-    true,
-    0,
-    coordinateSpace,
-    options.volume,
-    baseStrandWidth,
-    tipTaperPower,
-    cleanTransform
+  const guidesPayload = adaptUnifiedCurveSetForAlembic(
+    unified.guides,
+    coordinateSpace
   );
   children.push(writeAlembicCurveObject(w, 'Guides', guidesPayload));
 
   if (!guidesOnly) {
-    const renderPayload = buildCurveSetPayload(
-      cloud,
-      renderIndices,
-      false,
-      guideIndices.length,
-      coordinateSpace,
-      options.volume,
-      baseStrandWidth,
-      tipTaperPower,
-      cleanTransform
+    const renderPayload = adaptUnifiedCurveSetForAlembic(
+      unified.renderStrands,
+      coordinateSpace
     );
     children.push(writeAlembicCurveObject(w, 'RenderStrands', renderPayload));
   }
@@ -815,12 +647,199 @@ export function serializeStrandCloudToAlembicBytes(
       : coordinateSpace === 'blenderZUpMeters'
         ? 'Blender Groom (m)'
         : 'Normalized Y-Up';
+  const targetDesc = options.targetHead
+    ? ` [TargetGLB=${options.targetHead.name}]`
+    : '';
   const xfDesc = isIdentityGroomExportTransform(cleanTransform)
     ? ''
     : ` [UE5 scale=${cleanTransform.scale.toFixed(3)}, offsetCm=(${cleanTransform.offsetXCm.toFixed(2)},${cleanTransform.offsetYCm.toFixed(2)},${cleanTransform.offsetZCm.toFixed(2)})]`;
 
   return w.finishBytes(
     topObj.pointer,
-    `_ai_Application=Mesh2Hair Studio;_ai_Description=${sourceName} ${spaceDesc}${xfDesc}`
+    `_ai_Application=Mesh2Hair Studio;_ai_Description=${sourceName} ${spaceDesc}${targetDesc}${xfDesc}`
   );
+}
+
+// ============================================================================
+// Lightweight Ogawa v1 Binary Alembic Inspector (for automated parity tests)
+// ============================================================================
+
+export interface ParsedAlembicCurveObject {
+  name: string;
+  nVertices: Int32Array;
+  positions: Float32Array;
+  width: Float32Array;
+  groomGuide: Int32Array;
+  groomGroupId: Int32Array;
+  groomId: Int32Array;
+  groomRootUv: Float32Array;
+  groomRootUvExtent: number;
+  groomWidth: Float32Array;
+  groomColor: Float32Array;
+}
+
+export function inspectAlembicGroomArchive(bytes: Uint8Array): {
+  objects: Record<string, ParsedAlembicCurveObject>;
+} {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = textDecoder.decode(bytes.subarray(0, 5));
+  if (magic !== 'Ogawa') {
+    throw new Error(`Invalid Ogawa magic header: ${magic}`);
+  }
+  const archiveGroupPtr = dv.getBigUint64(8, true);
+
+  const readData = (ptr: bigint): Uint8Array => {
+    if ((ptr & DATA_BIT) === 0n) {
+      throw new Error('Expected Ogawa data pointer bit set');
+    }
+    const addr = Number(ptr & ~DATA_BIT);
+    if (addr === 0) return new Uint8Array(0);
+    const len = Number(dv.getBigUint64(addr, true));
+    return bytes.subarray(addr + 8, addr + 8 + len);
+  };
+
+  const readGroup = (ptr: bigint): bigint[] => {
+    if (ptr === 0n) return [];
+    const addr = Number(ptr);
+    const count = Number(dv.getBigUint64(addr, true));
+    const out: bigint[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      out[i] = dv.getBigUint64(addr + (i + 1) * 8, true);
+    }
+    return out;
+  };
+
+  interface RawProp {
+    name: string;
+    flags: number;
+    extent: number;
+    pod: number;
+    meta: string;
+    ptr: bigint;
+  }
+
+  const readCompoundProps = (compoundPtr: bigint): Map<string, RawProp> => {
+    const entries = readGroup(compoundPtr);
+    const map = new Map<string, RawProp>();
+    if (entries.length === 0) return map;
+    const headersBuf = readData(entries[entries.length - 1]);
+    const hdv = new DataView(
+      headersBuf.buffer,
+      headersBuf.byteOffset,
+      headersBuf.byteLength
+    );
+    let off = 0;
+    let idx = 0;
+    while (off < headersBuf.byteLength && idx < entries.length - 1) {
+      const flags = hdv.getUint32(off, true);
+      off += 4;
+      const isCompound = (flags & 0x03) === 0;
+      if (!isCompound) {
+        off += 1; // first sample index byte
+      }
+      const nameLen = headersBuf[off++];
+      const name = textDecoder.decode(headersBuf.subarray(off, off + nameLen));
+      off += nameLen;
+      const hasMeta = ((flags >>> 20) & 0xff) === 0xff;
+      let meta = '';
+      if (hasMeta) {
+        const metaLen = headersBuf[off++];
+        meta = textDecoder.decode(headersBuf.subarray(off, off + metaLen));
+        off += metaLen;
+      }
+      const extent = (flags >>> 12) & 0xff;
+      const pod = (flags >>> 4) & 0x0f;
+      map.set(name, {
+        name,
+        flags,
+        extent,
+        pod,
+        meta,
+        ptr: entries[idx++],
+      });
+    }
+    return map;
+  };
+
+  const readLeafRawSample = (prop: RawProp): Uint8Array => {
+    const g = readGroup(prop.ptr);
+    const rawWithKey = readData(g[0]);
+    return rawWithKey.subarray(16); // strip 16-byte Ogawa content key
+  };
+
+  const toF32 = (u8: Uint8Array): Float32Array => {
+    const copy = u8.slice();
+    return new Float32Array(copy.buffer);
+  };
+
+  const toI32 = (u8: Uint8Array): Int32Array => {
+    const copy = u8.slice();
+    return new Int32Array(copy.buffer);
+  };
+
+  const objects: Record<string, ParsedAlembicCurveObject> = {};
+
+  const walkObject = (objPtr: bigint, objName: string): void => {
+    const entries = readGroup(objPtr);
+    if (entries.length === 0) return;
+    const propsPtr = entries[0];
+    const headersData = readData(entries[entries.length - 1]);
+    // Last 32 bytes of object headers block are (props.key [16], childKey [16])
+    const childHdrLen = Math.max(0, headersData.byteLength - 32);
+    const childHdr = headersData.subarray(0, childHdrLen);
+    const cdv = new DataView(
+      childHdr.buffer,
+      childHdr.byteOffset,
+      childHdr.byteLength
+    );
+
+    const topProps = readCompoundProps(propsPtr);
+    const geomProp = topProps.get('.geom');
+    if (geomProp) {
+      const geomChildren = readCompoundProps(geomProp.ptr);
+      const pProp = geomChildren.get('P');
+      const nVertsProp = geomChildren.get('nVertices');
+      const widthProp = geomChildren.get('width');
+      const arbProp = geomChildren.get('.arbGeomParams');
+      if (pProp && nVertsProp && arbProp) {
+        const arb = readCompoundProps(arbProp.ptr);
+        const uvProp = arb.get('groom_root_uv')!;
+        objects[objName] = {
+          name: objName,
+          nVertices: toI32(readLeafRawSample(nVertsProp)),
+          positions: toF32(readLeafRawSample(pProp)),
+          width: widthProp
+            ? toF32(readLeafRawSample(widthProp))
+            : new Float32Array(0),
+          groomGuide: toI32(readLeafRawSample(arb.get('groom_guide')!)),
+          groomGroupId: toI32(readLeafRawSample(arb.get('groom_group_id')!)),
+          groomId: toI32(readLeafRawSample(arb.get('groom_id')!)),
+          groomRootUv: toF32(readLeafRawSample(uvProp)),
+          groomRootUvExtent: uvProp.extent,
+          groomWidth: toF32(readLeafRawSample(arb.get('groom_width')!)),
+          groomColor: toF32(readLeafRawSample(arb.get('groom_color')!)),
+        };
+      }
+    }
+
+    let off = 0;
+    let childIdx = 1;
+    while (off < childHdr.byteLength && childIdx < entries.length - 1) {
+      const nLen = cdv.getUint32(off, true);
+      off += 4;
+      const cName = textDecoder.decode(childHdr.subarray(off, off + nLen));
+      off += nLen;
+      const metaFlag = childHdr[off++];
+      if (metaFlag === 0xff) {
+        const mLen = cdv.getUint32(off, true);
+        off += 4 + mLen;
+      }
+      walkObject(entries[childIdx++], cName);
+    }
+  };
+
+  const archiveEntries = readGroup(archiveGroupPtr);
+  walkObject(archiveEntries[2], '');
+
+  return { objects };
 }

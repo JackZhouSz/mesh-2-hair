@@ -13,6 +13,7 @@ export type {
   BaseMeshVisibility,
   ExampleModelAsset,
   ExampleModelId,
+  ExportPreviewConfig,
   HairStats,
   HairViewportSettings,
   Mesh2HairPluginCallbacks,
@@ -20,6 +21,7 @@ export type {
   Mesh2HairPluginHistorySlice,
   SculptOverlayState,
   SemanticBrushConfig,
+  TargetHeadSummary,
   ViewDisplayMode,
   WizardStepId,
 } from './types';

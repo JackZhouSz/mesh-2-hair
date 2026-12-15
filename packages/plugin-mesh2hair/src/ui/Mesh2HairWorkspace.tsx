@@ -59,6 +59,7 @@ import type {
   Mesh2HairPluginHistorySlice,
   SculptOverlayState,
   SemanticBrushConfig,
+  TargetHeadSummary,
   ViewDisplayMode,
   WizardStepId,
 } from '../types';
@@ -240,8 +241,9 @@ export function Mesh2HairWorkspace({
     createDefaultGroomSculptConfig()
   );
   const [sculptShelfOpen, setSculptShelfOpen] = useState(true);
-  const [exportSpace, setExportSpace] =
-    useState<GroomCoordinateSpace>('blenderZUpMeters');
+  const [exportSpace, setExportSpace] = useState<GroomCoordinateSpace>(
+    'ue5MetaHumanCentimeters'
+  );
   const [exportFilter, setExportFilter] = useState<GroomExportFilter>(() =>
     createGroomExportFilter('allHair')
   );
@@ -250,6 +252,10 @@ export function Mesh2HairWorkspace({
   );
   const [exportPreviewEnabled, setExportPreviewEnabled] = useState(false);
   const [exportPreviewShowGuides, setExportPreviewShowGuides] = useState(true);
+  const [exportPreviewShowTargetHead, setExportPreviewShowTargetHead] =
+    useState(true);
+  const [targetHeadSummary, setTargetHeadSummary] =
+    useState<TargetHeadSummary | null>(null);
 
   // Direct imperative DOM refs for zero-latency 120Hz brush cursor & scissors cut-line overlay
   const sculptOverlaySvgRef = useRef<SVGSVGElement | null>(null);
@@ -1383,11 +1389,38 @@ export function Mesh2HairWorkspace({
     [exportPreviewEnabled, handleToggleExportPreview, stats, wizardStep]
   );
 
+  const handleUploadTargetHeadFile = useCallback(
+    async (file: File) => {
+      const hairApi = pluginRef.current;
+      if (!hairApi) return;
+      setErrorMsg(null);
+      try {
+        const summary = await hairApi.loadTargetHeadFromFile(file);
+        setTargetHeadSummary(summary);
+        setExportPreviewShowTargetHead(true);
+        if (wizardStep === 'simulation' && stats) {
+          handleToggleExportPreview(true);
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : t.app.errorLoadTargetGlb
+        );
+      }
+    },
+    [handleToggleExportPreview, stats, t.app.errorLoadTargetGlb, wizardStep]
+  );
+
+  const handleClearTargetHead = useCallback(() => {
+    pluginRef.current?.clearTargetHead();
+    setTargetHeadSummary(null);
+  }, []);
+
   useEffect(() => {
     pluginRef.current?.setExportPreview({
       enabled:
         wizardStep === 'simulation' && exportPreviewEnabled && Boolean(stats),
       showGuides: exportPreviewShowGuides,
+      showTargetHead: exportPreviewShowTargetHead,
       transform: exportTransform,
       filter: exportFilter,
     });
@@ -1395,8 +1428,10 @@ export function Mesh2HairWorkspace({
     wizardStep,
     exportPreviewEnabled,
     exportPreviewShowGuides,
+    exportPreviewShowTargetHead,
     exportTransform,
     exportFilter,
+    targetHeadSummary,
     stats,
   ]);
 
@@ -1406,7 +1441,26 @@ export function Mesh2HairWorkspace({
         ? pluginRef.current?.getExportBoundsCm(exportFilter, exportTransform) ??
           null
         : null,
-    [stats, exportFilter, exportTransform]
+    [stats, exportFilter, exportTransform, targetHeadSummary]
+  );
+
+  const physicalExportMetrics = useMemo(
+    () =>
+      stats
+        ? pluginRef.current?.getPhysicalExportMetrics(
+            exportFilter,
+            exportTransform
+          ) ?? null
+        : null,
+    [
+      stats,
+      exportFilter,
+      exportTransform,
+      targetHeadSummary,
+      config.geometry.strandWidth,
+      config.geometry.facialStrandWidth,
+      config.geometry.tipTaperPower,
+    ]
   );
 
   const handleExportGLB = useCallback(async () => {
@@ -1498,19 +1552,17 @@ export function Mesh2HairWorkspace({
     const hairApi = pluginRef.current;
     if (!hairApi) return;
     try {
+      // Direct Groom .ABC and Blender Bundle .ABC share the unified canonical UE5 Z-Up cm Groom contract
       const abcBlob = hairApi.exportGroomAlembic(
-        exportSpace,
+        'ue5MetaHumanCentimeters',
         exportFilter,
         exportTransform
       );
       const groupTag = getExportGroupSuffix();
-      const suffix =
-        exportSpace === 'ue5MetaHumanCentimeters'
-          ? '-ue5-groom.abc'
-          : exportSpace === 'blenderZUpMeters'
-            ? '-blender-groom.abc'
-            : '-groom.abc';
-      triggerBlobDownload(abcBlob, `${getCleanBaseName()}${groupTag}${suffix}`);
+      triggerBlobDownload(
+        abcBlob,
+        `${getCleanBaseName()}${groupTag}-ue5-groom.abc`
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : t.app.errorExportAlembic
@@ -1518,7 +1570,6 @@ export function Mesh2HairWorkspace({
     }
   }, [
     exportFilter,
-    exportSpace,
     exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
@@ -1536,8 +1587,10 @@ export function Mesh2HairWorkspace({
       const pyTag = groupTag.replace(/-/g, '_');
       const pyName = `import_${base}${pyTag}_to_metahuman.py`;
 
+      // Emit exact float32 UE5 Z-Up cm coordinates into the Bundle JSON; the generated Blender .PY
+      // constructs an upright Blender Hair Curves object (+Z Up, meters) and exports an identical UE5 .ABC.
       const doc = hairApi.exportCurvesJSON(
-        exportSpace,
+        'ue5MetaHumanCentimeters',
         exportFilter,
         exportTransform
       );
@@ -1566,7 +1619,6 @@ export function Mesh2HairWorkspace({
     }
   }, [
     exportFilter,
-    exportSpace,
     exportTransform,
     getCleanBaseName,
     getExportGroupSuffix,
@@ -2484,15 +2536,21 @@ export function Mesh2HairWorkspace({
       onClearBrush={() => pluginRef.current?.clearBrushStrokes()}
       onLoadExample={handleLoadExample}
       onUploadFile={handleUploadFile}
+      onUploadTargetHeadFile={handleUploadTargetHeadFile}
+      onClearTargetHead={handleClearTargetHead}
       onChangeExportSpace={setExportSpace}
       onChangeExportFilter={setExportFilter}
       onChangeExportTransform={handleChangeExportTransform}
       onToggleExportPreview={handleToggleExportPreview}
       onToggleExportPreviewGuides={setExportPreviewShowGuides}
+      onToggleExportPreviewTargetHead={setExportPreviewShowTargetHead}
       exportTransform={exportTransform}
       exportPreviewEnabled={exportPreviewEnabled}
       exportPreviewShowGuides={exportPreviewShowGuides}
+      exportPreviewShowTargetHead={exportPreviewShowTargetHead}
       exportBoundsCm={exportBoundsCm}
+      targetHeadSummary={targetHeadSummary}
+      physicalExportMetrics={physicalExportMetrics}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}
       onExportBlenderOBJ={handleExportBlenderOBJ}

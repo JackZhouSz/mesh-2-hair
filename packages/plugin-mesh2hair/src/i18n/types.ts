@@ -95,6 +95,7 @@ export interface TranslationCatalog {
     errorExportBlenderObj: string;
     errorExportMetaHuman: string;
     errorExportAlembic: string;
+    errorLoadTargetGlb: string;
   };
   sidebar: {
     analyzingModel: string;
@@ -310,6 +311,19 @@ export interface TranslationCatalog {
         mannequinGlb: string;
       };
       exportFilterEmptyHint: string;
+      targetHeadLabel: string;
+      targetHeadUploadBtn: string;
+      targetHeadReplaceBtn: string;
+      targetHeadClearBtn: string;
+      targetHeadShowMeshLabel: string;
+      targetHeadFittedSuffix: string;
+      physicalPreviewLabel: string;
+      physicalPreviewToggle: string;
+      physicalPreviewGuidesToggle: string;
+      physicalVisibleLabel: string;
+      physicalLongSuffix: string;
+      physicalShortSuffix: string;
+      physicalRootDiameterLabel: string;
       exportTransformTitle: string;
       exportPreviewBtn: string;
       exportPreviewActiveBtn: string;

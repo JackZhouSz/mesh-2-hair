@@ -318,9 +318,22 @@ export function evaluateCranialPolarityAt(
     outDir[outOffset + 1] = dirY / dl;
     outDir[outOffset + 2] = dirZ / dl;
   } else {
-    outDir[outOffset] = 0;
-    outDir[outOffset + 1] = -1;
-    outDir[outOffset + 2] = 0;
+    let fx: number;
+    let fy: number;
+    let fz: number;
+    if (Math.abs(gny) < 0.9) {
+      fx = gny * gnx;
+      fy = -1 + gny * gny;
+      fz = gny * gnz;
+    } else {
+      fx = gnz * gnx;
+      fy = gnz * gny;
+      fz = -1 + gnz * gnz;
+    }
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    outDir[outOffset] = fx / fl;
+    outDir[outOffset + 1] = fy / fl;
+    outDir[outOffset + 2] = fz / fl;
   }
 }
 
