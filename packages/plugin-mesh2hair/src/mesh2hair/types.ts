@@ -25,6 +25,18 @@ export type ResolvedHairstyleType = 'longFemale' | 'shortMedium' | 'none';
 export type CharacterHeadArchetype = 'auto' | 'female' | 'male';
 
 /**
+ * Head archetype resolved by Step 2. With `characterArchetype: 'auto'` it is `undetermined`
+ * when neither facial hair nor long draped hair decides it, rather than defaulting to male.
+ */
+export type DetectedHeadArchetype = 'female' | 'male' | 'undetermined';
+
+/**
+ * The cue the Auto archetype rests on: detected facial hair (male), long draped head hair
+ * without facial hair (female), or neither (`undetermined`).
+ */
+export type HeadArchetypeEvidence = 'facialHair' | 'longHair' | 'none';
+
+/**
  * Legacy combined facial hair mode kept for full backward compatibility,
  * now augmented with fine-grained 5-zone semantic switches (`SemanticZoneToggle`).
  */
@@ -221,8 +233,15 @@ export interface FacialSemanticAnalysis {
   resolvedFacialHair: ResolvedFacialHairMode;
   detectedHairstyle: ResolvedHairstyleType;
   detectedFacialHair: ResolvedFacialHairMode;
-  detectedArchetype: 'female' | 'male';
-  resolvedArchetype: 'female' | 'male';
+  detectedArchetype: DetectedHeadArchetype;
+  resolvedArchetype: DetectedHeadArchetype;
+  archetypeEvidence: HeadArchetypeEvidence;
+  /**
+   * `resolvedHairstyle` is `longFemale` only because Auto detection found hair hanging behind or
+   * beside the head down to the bottom cut of a short bust (not by the area-ratio rules, nor by a
+   * manual choice). Face zones then keep the behavior they have under short hair.
+   */
+  longHairFromBustCutOnly: boolean;
   detectedZones: SemanticZonePresenceFlags;
   resolvedZones: SemanticZonePresenceFlags;
   skinGreenBaseline: number;

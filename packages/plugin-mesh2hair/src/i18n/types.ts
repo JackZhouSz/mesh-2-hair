@@ -138,6 +138,12 @@ export interface TranslationCatalog {
       autoPrefix: string;
       femaleHead: string;
       maleHead: string;
+      undeterminedHead: string;
+      archetypeEvidence: {
+        facialHair: string;
+        longHair: string;
+        none: string;
+      };
       archetypeOptions: {
         auto: string;
         female: string;
