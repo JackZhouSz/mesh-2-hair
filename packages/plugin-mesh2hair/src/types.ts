@@ -27,6 +27,7 @@ import type {
   StrandSculptSnapshot,
   TargetImportFrame,
   TopologyCompatibilityResult,
+  UnfittedExportFrame,
 } from './mesh2hair';
 
 export type WizardStepId =
@@ -264,6 +265,9 @@ export interface Mesh2HairPluginController {
   getTargetHeadSummary(): TargetHeadSummary | null;
   setTargetImportFrame(frame: TargetImportFrame): void;
   getTargetImportFrame(): TargetImportFrame;
+  /** Placement of unfitted exports: approximate MetaHuman scale (default) or the source `.GLB` frame */
+  setUnfittedExportFrame(frame: UnfittedExportFrame): void;
+  getUnfittedExportFrame(): UnfittedExportFrame;
   setExportPreview(config: ExportPreviewConfig): void;
   getExportBoundsCm(
     exportFilter?: GroomExportFilter | readonly number[] | null,

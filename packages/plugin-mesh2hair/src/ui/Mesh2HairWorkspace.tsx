@@ -42,6 +42,7 @@ import {
   createDefaultReferenceOverlayAdjustment,
   createGroomExportFilter,
   sanitizeGroomExportTransform,
+  sanitizeUnfittedExportFrame,
   sanitizeReferenceOverlayAdjustment,
   type ChaosPhysicsConfig,
   type GroomCoordinateSpace,
@@ -56,6 +57,7 @@ import {
   type TargetImportFrame,
   type TextureSamplingMode,
   type TopologyCompatibilityResult,
+  type UnfittedExportFrame,
 } from '../mesh2hair';
 import {
   createProjectDocumentV1,
@@ -296,6 +298,8 @@ export function Mesh2HairWorkspace({
   const [failedTargetName, setFailedTargetName] = useState<string | null>(null);
   const [targetImportFrame, setTargetImportFrame] =
     useState<TargetImportFrame>(DEFAULT_TARGET_IMPORT_FRAME);
+  const [unfittedExportFrame, setUnfittedExportFrame] =
+    useState<UnfittedExportFrame>('metaHumanApprox');
   const hasRestoredWorkspaceRef = useRef(false);
   const latestConfigRef = useRef(config);
   latestConfigRef.current = config;
@@ -504,6 +508,11 @@ export function Mesh2HairWorkspace({
         setExportTransform(proj.exportTransform);
         setTargetImportFrame(proj.targetImportFrame);
         hairApi.setTargetImportFrame(proj.targetImportFrame);
+        const restoredUnfittedFrame = sanitizeUnfittedExportFrame(
+          proj.unfittedExportFrame
+        );
+        setUnfittedExportFrame(restoredUnfittedFrame);
+        hairApi.setUnfittedExportFrame(restoredUnfittedFrame);
         setReferenceOverlayAdjustment(proj.referenceOverlayAdjustment);
 
         if (bundle.referenceHeadGlbBytes) {
@@ -1752,6 +1761,7 @@ export function Mesh2HairWorkspace({
       exportFilter,
       exportTransform,
       targetImportFrame,
+      unfittedExportFrame,
       referenceOverlayAdjustment,
       referenceAnchors: hairApi.getSerializedReferenceAnchors(),
     });
@@ -1771,6 +1781,7 @@ export function Mesh2HairWorkspace({
     referenceOverlayAdjustment,
     stats?.modelName,
     targetImportFrame,
+    unfittedExportFrame,
   ]);
 
   const handleLoadProjectJsonFile = useCallback(
@@ -1803,6 +1814,11 @@ export function Mesh2HairWorkspace({
         setExportTransform(proj.exportTransform);
         setTargetImportFrame(proj.targetImportFrame);
         hairApi.setTargetImportFrame(proj.targetImportFrame);
+        const restoredUnfittedFrame = sanitizeUnfittedExportFrame(
+          proj.unfittedExportFrame
+        );
+        setUnfittedExportFrame(restoredUnfittedFrame);
+        hairApi.setUnfittedExportFrame(restoredUnfittedFrame);
         setReferenceOverlayAdjustment(proj.referenceOverlayAdjustment);
 
         hairApi.updatePipelineConfig(proj.config, {
@@ -1916,6 +1932,14 @@ export function Mesh2HairWorkspace({
     []
   );
 
+  const handleChangeUnfittedExportFrame = useCallback(
+    (nextFrame: UnfittedExportFrame) => {
+      setUnfittedExportFrame(nextFrame);
+      pluginRef.current?.setUnfittedExportFrame(nextFrame);
+    },
+    []
+  );
+
   const handleExportCameraView = useCallback(
     (view: 'front' | 'side' | 'back') => {
       if (view === 'front') {
@@ -1988,6 +2012,7 @@ export function Mesh2HairWorkspace({
         exportFilter,
         exportTransform,
         targetImportFrame,
+        unfittedExportFrame,
         referenceOverlayAdjustment,
         referenceAnchors: hairApi.getSerializedReferenceAnchors(),
       });
@@ -2011,6 +2036,7 @@ export function Mesh2HairWorkspace({
     referenceOverlayAdjustment,
     stats,
     targetImportFrame,
+    unfittedExportFrame,
   ]);
 
   const exportBoundsCm = useMemo(
@@ -2028,6 +2054,7 @@ export function Mesh2HairWorkspace({
       topologyCompatibility,
       targetHeadSummary,
       targetImportFrame,
+      unfittedExportFrame,
     ]
   );
 
@@ -2048,6 +2075,7 @@ export function Mesh2HairWorkspace({
       topologyCompatibility,
       targetHeadSummary,
       targetImportFrame,
+      unfittedExportFrame,
       config.geometry.strandWidth,
       config.geometry.facialStrandWidth,
       config.geometry.physicalFiberDiameterMm,
@@ -3305,6 +3333,7 @@ export function Mesh2HairWorkspace({
       onClearTargetHead={handleClearTargetHead}
       onRefreshTargetFit={handleRefreshTargetFit}
       onChangeTargetImportFrame={handleChangeTargetImportFrame}
+      onChangeUnfittedExportFrame={handleChangeUnfittedExportFrame}
       onChangeExportSpace={setExportSpace}
       onChangeExportFilter={setExportFilter}
       onChangeExportTransform={handleChangeExportTransform}
@@ -3336,6 +3365,7 @@ export function Mesh2HairWorkspace({
       targetFitFailureKind={targetFitFailureKind}
       failedTargetName={failedTargetName}
       targetImportFrame={targetImportFrame}
+      unfittedExportFrame={unfittedExportFrame}
       physicalExportMetrics={physicalExportMetrics}
       onExportAlembic={handleExportAlembic}
       onExportMetaHumanBundle={handleExportMetaHumanBundle}
