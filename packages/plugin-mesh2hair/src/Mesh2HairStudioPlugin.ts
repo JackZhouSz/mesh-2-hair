@@ -2648,6 +2648,7 @@ class Mesh2HairPluginRuntime
       hasChromaKeyHead: surface.hasChromaKeyMask,
       detectedArchetype: volume.semantics.detectedArchetype,
       resolvedArchetype: volume.semantics.resolvedArchetype,
+      archetypeEvidence: volume.semantics.archetypeEvidence,
       resolvedHairstyle: volume.semantics.resolvedHairstyle,
       resolvedFacialHair: volume.semantics.resolvedFacialHair,
       detectedHairstyle: volume.semantics.detectedHairstyle,

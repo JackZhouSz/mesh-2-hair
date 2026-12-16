@@ -1,6 +1,7 @@
 import type * as THREE from 'three';
 import type {
   ChaosPhysicsConfig,
+  DetectedHeadArchetype,
   GroomCoordinateSpace,
   GroomExportBoundsCm,
   GroomExportFilter,
@@ -10,6 +11,7 @@ import type {
   GroomSculptConfig,
   GroomSculptToolId,
   HairRootPoint,
+  HeadArchetypeEvidence,
   HairShaderConfig,
   HairStylePresetId,
   ManualTriangleZoneCode,
@@ -161,8 +163,9 @@ export interface HairStats {
   hasSculptEdits: boolean;
   generatedTriangles: number;
   hasChromaKeyHead: boolean;
-  detectedArchetype: 'female' | 'male';
-  resolvedArchetype: 'female' | 'male';
+  detectedArchetype: DetectedHeadArchetype;
+  resolvedArchetype: DetectedHeadArchetype;
+  archetypeEvidence: HeadArchetypeEvidence;
   resolvedHairstyle: ResolvedHairstyleType;
   resolvedFacialHair: ResolvedFacialHairMode;
   detectedHairstyle: ResolvedHairstyleType;

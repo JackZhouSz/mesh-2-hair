@@ -143,6 +143,12 @@ export const ru: TranslationCatalog = {
       autoPrefix: 'Авто:',
       femaleHead: 'Женская голова',
       maleHead: 'Мужская голова',
+      undeterminedHead: 'Не определено',
+      archetypeEvidence: {
+        facialHair: 'По найденной растительности на лице.',
+        longHair: 'По длинным волосам ниже подбородка, без растительности на лице.',
+        none: 'Растительность на лице и длинные волосы не найдены: проверьте причёску или выберите «Женская» или «Мужская».',
+      },
       archetypeOptions: {
         auto: 'Авто',
         female: 'Женская',

@@ -142,6 +142,12 @@ export const en: TranslationCatalog = {
       autoPrefix: 'Auto:',
       femaleHead: 'Female Head',
       maleHead: 'Male Head',
+      undeterminedHead: 'Undetermined',
+      archetypeEvidence: {
+        facialHair: 'Based on detected facial hair.',
+        longHair: 'Based on long hair below the chin, with no facial hair.',
+        none: 'No facial hair or long hair found: check the hairstyle, or pick Female or Male.',
+      },
       archetypeOptions: {
         auto: 'Auto',
         female: 'Female',

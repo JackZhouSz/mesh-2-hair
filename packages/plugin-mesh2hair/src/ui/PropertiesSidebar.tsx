@@ -977,14 +977,28 @@ export function PropertiesSidebar({
                   {t.sidebar.step2.archetypeTitle}
                 </h3>
                 {stats && (
-                  <span className="text-[11px] text-[#9aa1ae]">
+                  <span
+                    className={`text-[11px] ${
+                      stats.detectedArchetype === 'undetermined'
+                        ? 'text-[#d6a266]'
+                        : 'text-[#9aa1ae]'
+                    }`}
+                    title={t.sidebar.step2.archetypeEvidence[stats.archetypeEvidence]}
+                  >
                     {t.sidebar.step2.autoPrefix}{' '}
                     {stats.detectedArchetype === 'female'
                       ? t.sidebar.step2.femaleHead
-                      : t.sidebar.step2.maleHead}
+                      : stats.detectedArchetype === 'male'
+                        ? t.sidebar.step2.maleHead
+                        : t.sidebar.step2.undeterminedHead}
                   </span>
                 )}
               </div>
+              {stats && (
+                <p className="-mt-1.5 text-[11px] leading-snug text-[#8e96a4]">
+                  {t.sidebar.step2.archetypeEvidence[stats.archetypeEvidence]}
+                </p>
+              )}
 
               <div className="grid grid-cols-3 gap-1 p-1 bg-[#111317] rounded-md">
                 {archetypeOptions.map((opt) => {
