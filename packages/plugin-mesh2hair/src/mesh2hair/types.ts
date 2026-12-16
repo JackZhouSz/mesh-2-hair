@@ -114,6 +114,23 @@ export type GroomCoordinateSpace =
 export type TargetImportFrame = 'ue5InterchangeXZY' | 'ue5XForwardZNegXY';
 
 /**
+ * Placement of an unfitted groom export (no Target `.GLB` loaded):
+ * - `'metaHumanApprox'` (default): heuristic MetaHuman calibration (`faceUnit`-based scale, neck pivot at `Z = 150 cm`).
+ * - `'sourceMesh'`: exact inverse of the source `.GLB` normalization, so curves keep the uploaded mesh's
+ *   units (glTF meters), axes and origin, mapped into the export space with the selected `TargetImportFrame`.
+ */
+export type UnfittedExportFrame = 'metaHumanApprox' | 'sourceMesh';
+
+/**
+ * Source `.GLB` normalization applied on import: `normalized = scale * (source + offset)`.
+ * Matches `AnalyzedSurface.normalizationScale` / `normalizationOffset`.
+ */
+export interface SourceMeshFrame {
+  normalizationScale: number;
+  normalizationOffset: [number, number, number];
+}
+
+/**
  * Stage 1 & 2 Surface Sample extracted per source mesh triangle.
  */
 export interface SurfaceSample {

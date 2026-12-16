@@ -20,6 +20,7 @@ import {
   buildBlenderMetaHumanPythonScript,
   resolveBlenderBundleFilenames,
   resolveExportAllowedGroupIds,
+  sanitizeUnfittedExportFrame,
   serializeStrandCloudToBlenderOBJ,
   serializeStrandCloudToJSON,
 } from './serializers';
@@ -64,11 +65,13 @@ import type {
   SegmentationConfig,
   SegmentedHairVolume,
   SerializedReferenceRootAnchorSet,
+  SourceMeshFrame,
   StrandSculptSnapshot,
   StrandTraceConfig,
   TargetImportFrame,
   TopologyCompatibilityResult,
   TracedStrandCloud,
+  UnfittedExportFrame,
 } from './types';
 
 function buildSegmentationCacheKey(cfg: SegmentationConfig): string {
@@ -162,6 +165,7 @@ export class Mesh2HairPipeline {
   private mannequinGeometry: THREE.BufferGeometry | null = null;
   private targetHead: TargetHeadSurface | null = null;
   private targetImportFrame: TargetImportFrame = DEFAULT_TARGET_IMPORT_FRAME;
+  private unfittedExportFrame: UnfittedExportFrame = 'metaHumanApprox';
   private referenceHead: CanonicalLod0HeadMesh | null = null;
   private referenceOverlayAdjustment: ReferenceOverlayAdjustment =
     createDefaultReferenceOverlayAdjustment();
@@ -422,6 +426,31 @@ export class Mesh2HairPipeline {
     return this.targetImportFrame;
   }
 
+  /**
+   * Chooses where unfitted exports (no Target `.GLB`) are placed: the heuristic MetaHuman calibration
+   * (`'metaHumanApprox'`, default) or the source `.GLB` frame (`'sourceMesh'`: inverse of the import normalization).
+   */
+  public setUnfittedExportFrame(frame: UnfittedExportFrame): void {
+    this.unfittedExportFrame = sanitizeUnfittedExportFrame(frame);
+  }
+
+  public getUnfittedExportFrame(): UnfittedExportFrame {
+    return this.unfittedExportFrame;
+  }
+
+  /** Source normalization to invert for unfitted exports, or `null` for the MetaHuman heuristic. */
+  public getUnfittedSourceMeshFrame(): SourceMeshFrame | null {
+    if (this.unfittedExportFrame !== 'sourceMesh' || !this.surface) return null;
+    return {
+      normalizationScale: this.surface.normalizationScale,
+      normalizationOffset: [
+        this.surface.normalizationOffset[0],
+        this.surface.normalizationOffset[1],
+        this.surface.normalizationOffset[2],
+      ],
+    };
+  }
+
   public buildUnifiedExportPayload(
     geoConfig: GeometryBuildConfig,
     allowedGroups?: GroomExportFilter | readonly number[] | null,
@@ -434,6 +463,7 @@ export class Mesh2HairPipeline {
       targetHead: this.targetHead,
       referenceAnchors: this.referenceAnchors,
       targetImportFrame: targetImportFrame ?? this.targetImportFrame,
+      sourceMeshFrame: this.getUnfittedSourceMeshFrame(),
       allowedGroups,
       exportTransform,
       baseStrandWidth: geoConfig.strandWidth,
@@ -479,6 +509,7 @@ export class Mesh2HairPipeline {
       targetHead: this.targetHead,
       referenceAnchors: this.referenceAnchors,
       targetImportFrame: targetImportFrame ?? this.targetImportFrame,
+      sourceMeshFrame: this.getUnfittedSourceMeshFrame(),
       allowedGroups,
       exportTransform,
       baseStrandWidth: geoConfig.strandWidth,
@@ -573,7 +604,8 @@ export class Mesh2HairPipeline {
       exportTransform,
       this.targetHead,
       targetImportFrame ?? this.targetImportFrame,
-      this.referenceAnchors
+      this.referenceAnchors,
+      this.getUnfittedSourceMeshFrame()
     );
   }
 
@@ -884,6 +916,7 @@ export class Mesh2HairPipeline {
         targetHead: this.targetHead,
         referenceAnchors: this.referenceAnchors,
         targetImportFrame: targetImportFrame ?? this.targetImportFrame,
+        sourceMeshFrame: this.getUnfittedSourceMeshFrame(),
         facialStrandWidth,
         physicalFiberDiameterMm,
         tipTaperPower,
@@ -915,7 +948,8 @@ export class Mesh2HairPipeline {
       exportTransform,
       this.targetHead,
       targetImportFrame ?? this.targetImportFrame,
-      this.referenceAnchors
+      this.referenceAnchors,
+      this.getUnfittedSourceMeshFrame()
     );
   }
 
@@ -937,7 +971,8 @@ export class Mesh2HairPipeline {
       abcFilename,
       locale,
       allowedGroups,
-      exportTransform
+      exportTransform,
+      this.targetHead ? null : this.unfittedExportFrame
     );
   }
 
@@ -1032,6 +1067,7 @@ export class Mesh2HairPipeline {
       targetHead: this.targetHead,
       referenceAnchors: this.referenceAnchors,
       targetImportFrame: targetImportFrame ?? this.targetImportFrame,
+      sourceMeshFrame: this.getUnfittedSourceMeshFrame(),
       sourceName: this.surface?.name ?? 'model',
       baseStrandWidth,
       facialStrandWidth,
