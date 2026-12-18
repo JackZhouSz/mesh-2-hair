@@ -168,9 +168,12 @@ All export formats share two non-destructive export controls in **Step 4** that 
 ### Installation & Development
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/vibegameengine/mesh-2-hair.git
+# 1. Clone the repository with the studio-engine submodule
+git clone --recurse-submodules https://github.com/vibegameengine/mesh-2-hair.git
 cd mesh-2-hair
+
+# (If you already cloned without --recurse-submodules:)
+git submodule update --init packages/studio-engine
 
 # 2. Install workspace dependencies
 npm install
@@ -237,7 +240,7 @@ const abcBytes: Uint8Array = serializeStrandCloudToAlembicBytes(result.strands, 
 
 ## 🗂 Project & Sub-Package Structure
 
-`vibegameengine/mesh-2-hair` is a focused hair-grooming project organized as a clean workspace where the 3D hair pipeline (`@vibegameengine/plugin-mesh2hair`) uses an isolated internal WebGPU viewport sub-package (`@vibegameengine/studio-engine`) as its 3D canvas dependency:
+`vibegameengine/mesh-2-hair` is a focused hair-grooming project organized as a clean workspace where the 3D hair pipeline (`@vibegameengine/plugin-mesh2hair`) mounts onto the standalone [`vibegameengine/studio-engine`](https://github.com/vibegameengine/studio-engine) WebGPU 3D editor (`@vibegameengine/studio-engine`, GPL-3.0-only) connected as a git submodule at `packages/studio-engine`:
 
 ```text
 mesh-2-hair/
@@ -261,8 +264,8 @@ mesh-2-hair/
 │   │       ├── ui/                              # 4-step Hair Inspector, Pipeline Splash, Sculpt Shelf, Overlays
 │   │       └── i18n/                            # Typed UI localization catalog (English)
 │   │
-│   └── studio-engine/                 # @vibegameengine/studio-engine — Internal WebGPU 3D Viewport Sub-Package
-│       └── src/                       # WebGPURenderer host, 50/50 ClippingGroup, Numpad camera, Undo/Redo, UI chrome
+│   └── studio-engine/                 # git submodule -> vibegameengine/studio-engine (GPL-3.0-only)
+│       └── src/                       # WebGPURenderer host, ClippingGroup split, Numpad camera, Undo/Redo, UI Kit
 │
 ├── example/                           # Sample chroma-keyed .GLB character portraits for 1-click testing
 ├── src/                               # Application entry point & pipeline stage illustrations
@@ -271,7 +274,7 @@ mesh-2-hair/
 
 Sub-package documentation:
 - [`packages/plugin-mesh2hair/README.md`](./packages/plugin-mesh2hair/README.md) — Core hair generation, sculpt, physics, and export architecture.
-- [`packages/studio-engine/README.md`](./packages/studio-engine/README.md) — Internal WebGPU 3D viewport & workspace dependency (`@vibegameengine/studio-engine`).
+- [`packages/studio-engine/README.md`](./packages/studio-engine/README.md) — Standalone WebGPU 3D editor & UI kit submodule ([`vibegameengine/studio-engine`](https://github.com/vibegameengine/studio-engine), GPL-3.0-only).
 
 ---
 
@@ -299,4 +302,6 @@ Sub-package documentation:
 
 ## 📄 License
 
-Released under the **[MIT License](./LICENSE)** © 2026 [VibeGameEngine](https://github.com/vibegameengine).
+`mesh-2-hair` and `@vibegameengine/plugin-mesh2hair` source code in this repository are released under the **[MIT License](./LICENSE)** © 2026 [VibeGameEngine](https://github.com/vibegameengine).
+
+The 3D viewport editor submodule at `packages/studio-engine` ([`vibegameengine/studio-engine`](https://github.com/vibegameengine/studio-engine)) is licensed under **GPL-3.0-only**; distributed application builds combining `mesh-2-hair` with `studio-engine` must comply with GPL-3.0.

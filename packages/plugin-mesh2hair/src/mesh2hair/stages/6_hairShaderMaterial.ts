@@ -38,9 +38,15 @@ import type { HairShaderConfig } from '../types';
 
 export type StylizedHairMaterial = THREE.NodeMaterial;
 
-type TslFloatInput = THREE.Node<'float'>;
-type TslVec3Input = THREE.Node<'vec3'>;
-type TslVec4Like = THREE.Node<'vec4'>;
+type TslFloatInput = '__TypeScript_NODE_TYPE__' extends keyof THREE.Node
+  ? ReturnType<typeof dot>
+  : THREE.Node;
+type TslVec3Input = '__TypeScript_NODE_TYPE__' extends keyof THREE.Node
+  ? ReturnType<typeof cross>
+  : THREE.Node;
+type TslVec4Like = '__TypeScript_NODE_TYPE__' extends keyof THREE.Node
+  ? ReturnType<ReturnType<typeof vec4>['normalize']>
+  : THREE.Node;
 
 interface HairTslUniformHandles {
   uKeyLightDir: { value: THREE.Vector3 };

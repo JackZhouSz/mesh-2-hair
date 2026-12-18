@@ -1,0 +1,3 @@
+[submodule "packages/studio-engine"]
+	path = packages/studio-engine
+	url = https://github.com/vibegameengine/studio-engine.git
